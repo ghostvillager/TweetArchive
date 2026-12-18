@@ -1,5 +1,10 @@
 # urls.txt — 自動更新
 
+# folder: test
+https://x.com/tsukamotea/status/2133723278061850786
+https://x.com/kirimmitsu/status/2133763735105990875
+https://x.com/eternaltoysAKB/status/2133740439459246430
+
 # folder: 冬コミ
 https://x.com/whitecrossload/status/2125870173441946086
 https://x.com/Onimushi/status/2118641539769676250

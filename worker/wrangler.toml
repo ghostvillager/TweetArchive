@@ -1,0 +1,12 @@
+name = "tweet-archive-api"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+
+[vars]
+GITHUB_REPO = "ghostvillager/TweetArchive"
+GITHUB_PATH = "urls.txt"
+GITHUB_BRANCH = "main"
+
+[[kv_namespaces]]
+binding = "TWEET_ARCHIVE"
+id = "9d5ddc4c4dc7468f939648734a63f086"

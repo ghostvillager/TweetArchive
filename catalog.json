@@ -3,7 +3,8 @@
   "folders": [
     "未分類",
     "東京店",
-    "冬コミ"
+    "冬コミ",
+    "test"
   ],
   "items": [
     {
@@ -50,6 +51,21 @@
       "id": "2118641539769676250",
       "url": "https://x.com/Onimushi/status/2118641539769676250",
       "folder": "冬コミ"
+    },
+    {
+      "id": "2133723278061850786",
+      "url": "https://x.com/tsukamotea/status/2133723278061850786",
+      "folder": "test"
+    },
+    {
+      "id": "2133763735105990875",
+      "url": "https://x.com/kirimmitsu/status/2133763735105990875",
+      "folder": "test"
+    },
+    {
+      "id": "2133740439459246430",
+      "url": "https://x.com/eternaltoysAKB/status/2133740439459246430",
+      "folder": "test"
     }
   ]
 }

@@ -5,6 +5,10 @@ tweet_archive.py
 
 本文・画像・動画をカレントの archive/ に保存。
 メディアは実際にダウンロードして media/ フォルダに置く。
+一回実行で取得〜デプロイまで全部やる。
+
+使い方:
+  python tweet_archive.py
 """
 
 from __future__ import annotations
@@ -16,6 +20,8 @@ import shutil
 import subprocess
 import threading
 import urllib.request
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+from urllib.parse import urlparse, unquote
 from pathlib import Path
 from tkinter import simpledialog, ttk
 import tkinter as tk
@@ -143,7 +149,6 @@ def fetch_and_save_media(url: str, tid: str):
             murl = m.get("media_url_https") or m.get("url") or ""
             if not murl or "pbs.twimg.com" not in murl:
                 continue
-            # 大きいサイズを優先
             if "?format=" not in murl and "name=" not in murl:
                 murl = murl + "?name=large"
             ext = ".jpg"
@@ -165,111 +170,1141 @@ def fetch_and_save_media(url: str, tid: str):
         print(f"  取得失敗 {tid}: {e}", flush=True)
     return text, media_local
 
-VIEWER_HTML = r"""<!DOCTYPE html>
-<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tweet Archive</title>
+# ==================== 完全版 VIEWER HTML（エクスプローラー風・正確版） ====================
+VIEWER_HTML = r'''<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tweet Archive</title>
 <style>
-*{box-sizing:border-box}
-body{font-family:"Segoe UI",Tahoma,sans-serif;margin:0;background:#f0f0f0;color:#222}
-.toolbar{display:flex;align-items:center;gap:8px;padding:4px 8px;background:#e0e0e0;border-bottom:1px solid #bbb;position:sticky;top:0;z-index:30}
-.toolbar button{background:#fff;border:1px solid #999;padding:3px 10px;cursor:pointer;border-radius:2px;font-size:13px}
-.container{display:flex}
-.sidebar{width:180px;min-width:180px;background:#fff;border-right:1px solid #ccc;height:calc(100vh - 33px);overflow:auto;position:sticky;top:33px;padding:4px 0}
-.sidebar .item{display:flex;align-items:center;gap:4px;padding:3px 8px;cursor:pointer;font-size:13px;user-select:none}
-.sidebar .item:hover{background:#e5f3ff}
-.sidebar .item.active{background:#cce8ff}
-.sidebar img{width:16px;height:16px}
-.tri{width:12px;display:inline-block;font-size:10px;color:#666}
-.main{flex:1;padding:8px 8px 8px 12px}
-.timeline{width:100%;max-width:520px}
-.tweet{background:#fff;margin:0 0 8px 0;padding:8px;border:1px solid #ccc;border-radius:3px}
-.tweet .text{white-space:pre-wrap;line-height:1.35;font-size:13px;border:1px solid #e0e0e0;padding:6px;background:#fafafa;border-radius:2px;margin-bottom:6px}
-.media{display:flex;flex-wrap:wrap;gap:4px}
-.media img,.media video{max-width:100%;max-height:240px;border-radius:2px}
-.ctx{position:fixed;background:#fff;border:1px solid #aaa;box-shadow:2px 2px 4px rgba(0,0,0,.2);z-index:100;display:none;min-width:140px}
-.ctx div{padding:4px 12px;cursor:pointer;font-size:13px}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:"MS UI Gothic","Segoe UI",Tahoma,sans-serif;background:#f0f0f0;color:#222;font-size:13px}
+.toolbar{display:flex;align-items:center;gap:6px;padding:4px 8px;background:#e0e0e0;border-bottom:1px solid #bbb;position:sticky;top:0;z-index:50;flex-wrap:wrap}
+.toolbar button{background:#fff;border:1px solid #999;padding:3px 10px;cursor:pointer;border-radius:2px;font-size:12px}
+.toolbar button:hover{background:#e8f4ff}
+.toolbar .title{font-weight:bold;margin-left:4px}
+.container{display:flex;min-height:calc(100vh - 33px)}
+.sidebar{width:240px;min-width:240px;background:#fff;border-right:1px solid #ccc;overflow:auto;position:sticky;top:33px;height:calc(100vh - 33px);padding:4px 0}
+.sidebar .node{user-select:none}
+.sidebar .row{display:flex;align-items:center;gap:2px;padding:3px 4px 3px 2px;cursor:pointer;white-space:nowrap}
+.sidebar .row:hover{background:#e5f3ff}
+.sidebar .row.active{background:#cce8ff}
+.sidebar .row.drag-over{background:#b8e0ff;outline:1px dashed #39f}
+.sidebar .row.dragging{opacity:0.4}
+.sidebar .tri{width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;color:#444;flex-shrink:0;cursor:pointer}
+.sidebar .tri.hidden{visibility:hidden}
+.sidebar img.icon{width:16px;height:16px;flex-shrink:0}
+.sidebar .label{overflow:hidden;text-overflow:ellipsis;font-size:13px}
+.sidebar .children{padding-left:16px}
+.sidebar .add-btn{display:block;width:calc(100% - 12px);margin:6px 6px 2px;padding:4px;background:#f8f8f8;border:1px dashed #999;text-align:center;cursor:pointer;font-size:12px;border-radius:2px}
+.sidebar .add-btn:hover{background:#e5f3ff;border-color:#66a}
+.main{flex:1;padding:8px 10px;overflow:auto}
+.timeline{max-width:480px}
+.tweet{background:#fff;margin:0 0 8px 0;padding:8px;border:1px solid #ccc;border-radius:3px;cursor:grab}
+.tweet:active{cursor:grabbing}
+.tweet.dragging{opacity:0.45}
+.tweet .text{white-space:pre-wrap;line-height:1.4;font-size:13px;border:1px solid #ddd;padding:6px 8px;background:#fafafa;border-radius:2px;margin-bottom:6px}
+.tweet .media{display:flex;flex-wrap:wrap;gap:4px}
+.tweet .media img,.tweet .media video{max-width:100%;max-height:220px;border-radius:2px;border:1px solid #eee}
+.ctx{position:fixed;background:#fff;border:1px solid #aaa;box-shadow:2px 2px 5px rgba(0,0,0,.25);z-index:100;display:none;min-width:170px}
+.ctx div{padding:5px 14px;cursor:pointer;font-size:12px}
 .ctx div:hover{background:#e5f3ff}
+.ctx .sep{height:1px;background:#ddd;margin:2px 0;padding:0}
+.ctx .disabled{color:#aaa;cursor:default}
+.empty{color:#888;padding:16px;font-size:13px}
+.pathbar{font-size:12px;color:#555;margin-bottom:6px;padding:2px 0}
 @media (max-width:700px){
   .container{flex-direction:column}
-  .sidebar{width:100%;min-width:0;height:auto;position:static;display:flex;overflow-x:auto;border-right:0;border-bottom:1px solid #ccc}
+  .sidebar{width:100%;min-width:0;height:auto;position:static;border-right:0;border-bottom:1px solid #ccc}
   .main{padding:6px}
   .timeline{max-width:100%}
 }
-</style></head>
+</style>
+</head>
 <body>
 <div class="toolbar">
   <button onclick="location.reload()">↻ 更新</button>
-  <span style="margin-left:6px;font-weight:bold">Tweet Archive</span>
+  <button onclick="addTweet()">＋ ツイート追加</button>
+  <button onclick="addFolder(currentPath)">＋ フォルダ</button>
+  <button onclick="exportStructure()" title="urls.txt形式で表示">構造を表示</button>
+  <span class="title">Tweet Archive</span>
 </div>
 <div class="container">
-  <div class="sidebar" id="menu" oncontextmenu="showCtx(event)"></div>
+  <div class="sidebar" id="menu"></div>
   <div class="main">
+    <div class="pathbar" id="pathbar"></div>
     <div class="timeline" id="content"></div>
   </div>
 </div>
-<div class="ctx" id="ctx">
-  <div onclick="alert('フォルダ追加はPCの tweet_archive.py で行ってください')">新しいフォルダ</div>
-  <div onclick="alert('削除はPC側で')">削除</div>
-  <div onclick="alert('コピー')">コピー</div>
-  <div onclick="alert('貼り付け')">貼り付け</div>
-</div>
+<div class="ctx" id="ctx"></div>
+
 <script>
-let all=[],current="all";
-async function load(){
-  const r=await fetch("data/bookmarks.json?"+Date.now());
-  all=await r.json();
-  const fs=["all",...new Set(all.map(x=>x.folder||"未分類"))];
-  const menu=document.getElementById("menu");
-  menu.innerHTML="";
-  fs.forEach(f=>{
-    const div=document.createElement("div");
-    div.className="item";
-    div.innerHTML=`<span class="tri">▶</span><img src="icon/folder.ico" onerror="this.style.display=\'none\'"> <span>${f==="all"?"すべて":f}</span>`;
-    div.onclick=()=>{current=f;render()};
-    menu.appendChild(div);
-  });
+// __API_BASE__ は python がデプロイ時に書き換える（空ならローカル優先）
+const API_BASE = "__API_BASE__";
+const STORAGE_KEY = "tweet_archive_tree_v5";
+const ASSIGN_KEY  = "tweet_archive_assign_v5";
+
+let all = [];
+let tree = { name: "root", open: true, children: [] };
+let assignments = {};
+let currentPath = "";
+let dragType = null;
+let dragId = null;
+
+function loadState() {
+  try { const t = localStorage.getItem(STORAGE_KEY); if (t) tree = JSON.parse(t); } catch(e){}
+  try { const a = localStorage.getItem(ASSIGN_KEY); if (a) assignments = JSON.parse(a); } catch(e){}
+}
+function saveState() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(tree));
+  localStorage.setItem(ASSIGN_KEY, JSON.stringify(assignments));
+}
+
+function findNode(path) {
+  if (!path) return tree;
+  const parts = path.split("/");
+  let node = tree;
+  for (const p of parts) {
+    if (!node.children) return null;
+    node = node.children.find(c => c.name === p);
+    if (!node) return null;
+  }
+  return node;
+}
+
+function hasChildren(node) {
+  return !!(node && node.children && node.children.length > 0);
+}
+
+async function load() {
+  // リモート Worker があればそこから、なければ静的 JSON
+  try {
+    if (canFetchNow() && !isLocalApi()) {
+      const r = await fetch(apiUrl("/api/state") + "?" + Date.now());
+      if (r.ok) {
+        const st = await r.json();
+        if (st.bookmarks) all = st.bookmarks;
+        if (st.assignments) assignments = st.assignments;
+        // ツリーが空なら bookmarks / assignments から組み立て
+        if (st.tree && st.tree.children && st.tree.children.length) {
+          tree = st.tree;
+        } else {
+          const names = new Set();
+          (all || []).forEach(it => names.add(it.folder || "未分類"));
+          Object.values(assignments || {}).forEach(f => names.add(f || "未分類"));
+          tree = { name: "root", open: true, children: [] };
+          const ensure = (parts) => {
+            let node = tree;
+            parts.forEach(p => {
+              if (!node.children) node.children = [];
+              let ch = node.children.find(x => x.name === p);
+              if (!ch) { ch = { name: p, open: true, children: [] }; node.children.push(ch); }
+              node = ch;
+            });
+          };
+          [...names].filter(Boolean).sort().forEach(n => {
+            ensure(String(n).split("/").filter(Boolean));
+          });
+        }
+        // ローカルにもキャッシュ
+        saveState();
+        renderMenu();
+        render();
+        return;
+      }
+    }
+  } catch (e) { console.warn("API state failed", e); }
+
+  const r = await fetch("data/bookmarks.json?" + Date.now());
+  all = await r.json();
+  loadState();
+
+  if (!tree.children || tree.children.length === 0) {
+    const folders = [...new Set(all.map(x => x.folder || "未分類"))];
+    tree.children = folders.map(f => ({ name: f, open: false, children: [] }));
+    all.forEach(it => { if (it.id) assignments[it.id] = it.folder || "未分類"; });
+    saveState();
+  } else {
+    all.forEach(it => {
+      if (it.id && !(it.id in assignments)) assignments[it.id] = it.folder || "未分類";
+    });
+    saveState();
+  }
+  renderMenu();
   render();
 }
-function render(){
-  document.querySelectorAll(".sidebar .item").forEach(el=>{
-    const name=el.querySelectorAll("span")[1].textContent;
-    el.classList.toggle("active",(name==="すべて"&&current==="all")||name===current);
-  });
-  const content=document.getElementById("content");
-  const items=current==="all"?all:all.filter(x=>(x.folder||"未分類")===current);
-  const valid=items.filter(it=>(it.text&&it.text.trim())||(it.media&&it.media.length));
-  content.innerHTML=valid.map(it=>{
-    let media="";
-    (it.media||[]).forEach(m=>{
-      if(m.type==="video") media+=`<video src="${m.path}" controls style="max-width:100%"></video>`;
-      else media+=`<img src="${m.path}" loading="lazy">`;
+
+function renderMenu() {
+  const menu = document.getElementById("menu");
+  menu.innerHTML = "";
+
+  // 「すべて」は常にルート
+  const allHas = hasChildren(tree);
+  const allRow = createRow("", "すべて", true, tree.open, allHas);
+  menu.appendChild(allRow);
+
+  if (tree.open && allHas) {
+    const childrenDiv = document.createElement("div");
+    childrenDiv.className = "children";
+    tree.children.forEach(child => {
+      childrenDiv.appendChild(buildNode(child, child.name));
     });
-    const textHtml=it.text?`<div class="text">${it.text.replace(/</g,"<")}</div>`:"";
-    return `<div class="tweet">${textHtml}<div class="media">${media}</div></div>`;
-  }).join("")||"<p style='color:#888;padding:12px'>なし</p>";
+    menu.appendChild(childrenDiv);
+  }
+
+  const add = document.createElement("div");
+  add.className = "add-btn";
+  add.textContent = "＋ フォルダ（トップ）";
+  add.onclick = () => addFolder("");
+  menu.appendChild(add);
 }
-function showCtx(e){
-  e.preventDefault();
-  const c=document.getElementById("ctx");
-  c.style.left=e.pageX+"px";
-  c.style.top=e.pageY+"px";
-  c.style.display="block";
+
+function buildNode(node, path) {
+  const wrap = document.createElement("div");
+  wrap.className = "node";
+
+  const has = hasChildren(node);
+  const row = createRow(path, node.name, false, !!node.open, has);
+  wrap.appendChild(row);
+
+  // 子があるときだけ、かつ開いているときだけ子を描画
+  if (has && node.open) {
+    const ch = document.createElement("div");
+    ch.className = "children";
+    node.children.forEach(c => {
+      ch.appendChild(buildNode(c, path + "/" + c.name));
+    });
+    wrap.appendChild(ch);
+  }
+  return wrap;
 }
-document.addEventListener("click",()=>document.getElementById("ctx").style.display="none");
+
+function createRow(path, label, isAll, isOpen, hasChild) {
+  const row = document.createElement("div");
+  row.className = "row" + (currentPath === path ? " active" : "");
+  row.dataset.path = path;
+
+  // ★ 子がいるときだけ三角形を表示。空なら非表示
+  const tri = document.createElement("span");
+  tri.className = "tri" + (hasChild ? "" : " hidden");
+  tri.textContent = isOpen ? "▼" : "▶";
+  if (hasChild) {
+    tri.onclick = (e) => { e.stopPropagation(); toggleOpen(path); };
+  }
+
+  const img = document.createElement("img");
+  img.className = "icon";
+  img.src = "icon/folder.ico";
+  img.onerror = () => { img.style.display = "none"; };
+
+  const span = document.createElement("span");
+  span.className = "label";
+  span.textContent = label;
+
+  row.appendChild(tri);
+  row.appendChild(img);
+  row.appendChild(span);
+
+  row.onclick = () => { currentPath = path; renderMenu(); render(); };
+
+  row.oncontextmenu = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    showCtx(e, path);
+  };
+
+  // フォルダをドラッグ可能（すべて以外）
+  if (!isAll) {
+    row.draggable = true;
+    row.ondragstart = (e) => {
+      dragType = "folder";
+      dragId = path;
+      row.classList.add("dragging");
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", path);
+    };
+    row.ondragend = () => {
+      row.classList.remove("dragging");
+      dragType = null; dragId = null;
+    };
+  }
+
+  // ドロップ受け
+  row.ondragover = (e) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    row.classList.add("drag-over");
+  };
+  row.ondragleave = () => row.classList.remove("drag-over");
+  row.ondrop = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    row.classList.remove("drag-over");
+    const targetPath = path;
+
+    if (dragType === "tweet" && dragId) {
+      // ツイート（ファイル）をフォルダへ
+      assignments[dragId] = targetPath || "未分類";
+      saveState();
+      render();
+    } else if (dragType === "folder" && dragId) {
+      // フォルダを別フォルダの中へ（エクスプローラーと同じ）
+      moveFolder(dragId, targetPath);
+    }
+    dragType = null; dragId = null;
+  };
+
+  return row;
+}
+
+function toggleOpen(path) {
+  if (path === "") {
+    tree.open = !tree.open;
+  } else {
+    const node = findNode(path);
+    if (node) node.open = !node.open;
+  }
+  saveState();
+  renderMenu();
+}
+
+// フォルダを destPath の中に移動（エクスプローラーと同じ）
+function moveFolder(srcPath, destPath) {
+  if (!srcPath) return;
+  // 自分自身や自分の子孫には入れない
+  if (destPath === srcPath || (destPath && destPath.startsWith(srcPath + "/"))) {
+    alert("自分の中には移動できません");
+    return;
+  }
+
+  const srcParts = srcPath.split("/");
+  const srcName = srcParts.pop();
+  const srcParentPath = srcParts.join("/");
+  const srcParent = findNode(srcParentPath);
+  if (!srcParent || !srcParent.children) return;
+
+  const node = srcParent.children.find(c => c.name === srcName);
+  if (!node) return;
+
+  const dest = findNode(destPath);
+  if (!dest) return;
+  if (!dest.children) dest.children = [];
+
+  // 同名チェック
+  if (dest.children.some(c => c.name === srcName)) {
+    alert("移動先に同じ名前のフォルダがあります");
+    return;
+  }
+
+  // 取り外して付け直す
+  srcParent.children = srcParent.children.filter(c => c.name !== srcName);
+  dest.children.push(node);
+  dest.open = true;  // 移動先を開く
+
+  const newPath = destPath ? destPath + "/" + srcName : srcName;
+
+  // ツイートの割り当てパスを更新
+  Object.keys(assignments).forEach(id => {
+    const p = assignments[id];
+    if (p === srcPath) assignments[id] = newPath;
+    else if (p.startsWith(srcPath + "/")) assignments[id] = newPath + p.slice(srcPath.length);
+  });
+
+  if (currentPath === srcPath) currentPath = newPath;
+  else if (currentPath.startsWith(srcPath + "/")) currentPath = newPath + currentPath.slice(srcPath.length);
+
+  saveState();
+  renderMenu();
+  render();
+}
+
+function render() {
+  const pathbar = document.getElementById("pathbar");
+  pathbar.textContent = currentPath === "" ? "すべて" : currentPath;
+
+  const content = document.getElementById("content");
+  let items;
+  if (currentPath === "") {
+    // 「すべて」は全ツイート
+    items = all.slice();
+  } else {
+    // そのフォルダ直下のツイートのみ（サブフォルダの中は出さない＝エクスプローラーと同じ）
+    items = all.filter(it => {
+      const p = assignments[it.id] || it.folder || "未分類";
+      return p === currentPath;
+    });
+  }
+  items = items.filter(it => (it.text && it.text.trim()) || (it.media && it.media.length));
+
+  if (!items.length) {
+    content.innerHTML = '<div class="empty">なし<br><small>「＋ ツイート追加」でURLを追加できます</small></div>';
+    return;
+  }
+
+  content.innerHTML = items.map(it => {
+    let media = "";
+    (it.media || []).forEach(m => {
+      const src = m.path || m.url || "";
+      if (!src) return;
+      if (m.type === "video") media += `<video src="${src}" controls preload="metadata"></video>`;
+      else media += `<img src="${src}" loading="lazy" alt="">`;
+    });
+    const textHtml = (it.text && it.text.trim()) ? `<div class="text">${esc(it.text)}</div>` : "";
+    return `<div class="tweet" draggable="true" data-id="${it.id}"
+      ondragstart="onTweetDragStart(event,'${it.id}')"
+      ondragend="onTweetDragEnd(event)">${textHtml}<div class="media">${media}</div></div>`;
+  }).join("");
+}
+
+function onTweetDragStart(e, id) {
+  dragType = "tweet";
+  dragId = id;
+  e.target.classList.add("dragging");
+  e.dataTransfer.effectAllowed = "move";
+}
+function onTweetDragEnd(e) {
+  e.target.classList.remove("dragging");
+  dragType = null; dragId = null;
+}
+
+function esc(s) {
+  return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+
+function isLocalApi() {
+  const h = location.hostname;
+  return h === "localhost" || h === "127.0.0.1";
+}
+function apiUrl(path) {
+  if (isLocalApi()) return path;
+  if (API_BASE && API_BASE.indexOf("__") === -1) return API_BASE.replace(/\/$/, "") + path;
+  return path;
+}
+function canFetchNow() {
+  return isLocalApi() || (API_BASE && API_BASE.indexOf("__") === -1);
+}
+
+async function addTweet() {
+  const url = prompt("追加するツイートのURL（またはID）:");
+  if (!url || !url.trim()) return;
+  const raw = url.trim();
+  let tid = null;
+  const m = raw.match(/\/status\/(\d+)/);
+  if (m) tid = m[1];
+  else if (/^\d+$/.test(raw)) tid = raw;
+  if (!tid) { alert("有効なツイートURL/IDではありません"); return; }
+
+  const folder = currentPath || "未分類";
+
+  // 既にある場合はフォルダ移動だけ
+  if (all.some(it => it.id === tid)) {
+    assignments[tid] = folder;
+    const it = all.find(x => x.id === tid);
+    if (it) it.folder = folder;
+    saveState();
+    render();
+    // ローカルなら urls.txt も更新
+    if (isLocalApi()) {
+      try {
+        await fetch(apiUrl("/api/move"), {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({id: tid, folder: folder})
+        });
+      } catch(e) {}
+    }
+    alert("既にあるツイートを「" + folder + "」に移動しました");
+    return;
+  }
+
+  // ★ ローカルAPIがあるとき → すぐ取得
+  if (canFetchNow()) {
+    try {
+      const res = await fetch(apiUrl("/api/add"), {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({url: raw, folder: folder})
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        alert("取得失敗: " + (data.error || "不明なエラー"));
+        return;
+      }
+      const item = data.item;
+      all = all.filter(x => x.id !== item.id);
+      all.push(item);
+      assignments[item.id] = folder;
+      saveState();
+      render();
+      alert("追加・取得完了");
+      return;
+    } catch (e) {
+      alert("API接続失敗: " + e.message + "\\npython tweet_archive.py が起動しているか確認してください");
+      return;
+    }
+  }
+
+  // Pages（リモート）の場合は仮追加のみ（本文取得にはローカルが必要）
+  const item = {
+    id: tid,
+    url: raw.startsWith("http") ? raw.split("?")[0] : "https://x.com/i/status/" + tid,
+    folder: folder,
+    text: "（未取得）\\n本文・画像をすぐ取るには http://localhost:8080 で開いて追加してください",
+    media: []
+  };
+  all.push(item);
+  assignments[tid] = folder;
+  saveState();
+  render();
+  alert("API が未設定です。\\npython tweet_archive.py を一度実行して Worker をデプロイするか、localhost で追加してください。");
+}
+
+function showCtx(e, path) {
+  const c = document.getElementById("ctx");
+  c.innerHTML = "";
+  const items = [
+    { label: "この中に新しいフォルダ", action: () => addFolder(path) },
+    { label: "この中にツイートを追加", action: () => { currentPath = path; addTweet(); } },
+    { sep: true },
+    { label: "名前変更", action: () => renameFolder(path), disabled: path === "" },
+    { label: "削除", action: () => deleteFolder(path), disabled: path === "" },
+  ];
+  items.forEach(it => {
+    if (it.sep) { const s = document.createElement("div"); s.className = "sep"; c.appendChild(s); return; }
+    const d = document.createElement("div");
+    d.textContent = it.label;
+    if (it.disabled) d.className = "disabled";
+    else d.onclick = () => { c.style.display = "none"; it.action(); };
+    c.appendChild(d);
+  });
+  c.style.left = e.pageX + "px";
+  c.style.top = e.pageY + "px";
+  c.style.display = "block";
+}
+document.addEventListener("click", () => document.getElementById("ctx").style.display = "none");
+
+function addFolder(parentPath) {
+  const name = prompt("新しいフォルダ名:");
+  if (!name || !name.trim()) return;
+  const n = name.trim();
+  if (n.includes("/")) { alert("「/」は使えません"); return; }
+
+  const parent = findNode(parentPath);
+  if (!parent) return;
+  if (!parent.children) parent.children = [];
+  if (parent.children.some(c => c.name === n)) { alert("同じ名前のフォルダがあります"); return; }
+
+  parent.children.push({ name: n, open: false, children: [] });
+  // 親を開く（子ができたので▶が出る）
+  parent.open = true;
+  saveState();
+  renderMenu();
+}
+
+function deleteFolder(path) {
+  if (!path) return;
+  if (!confirm("「" + path + "」を削除しますか？\\n（中のツイートは「未分類」に移動）")) return;
+
+  const parts = path.split("/");
+  const name = parts.pop();
+  const parentPath = parts.join("/");
+  const parent = findNode(parentPath);
+  if (!parent || !parent.children) return;
+  parent.children = parent.children.filter(c => c.name !== name);
+
+  Object.keys(assignments).forEach(id => {
+    const p = assignments[id];
+    if (p === path || p.startsWith(path + "/")) assignments[id] = "未分類";
+  });
+  if (currentPath === path || currentPath.startsWith(path + "/")) currentPath = "";
+  saveState();
+  renderMenu();
+  render();
+}
+
+function renameFolder(path) {
+  if (!path) return;
+  const parts = path.split("/");
+  const oldName = parts.pop();
+  const parentPath = parts.join("/");
+  const newName = prompt("新しい名前:", oldName);
+  if (!newName || !newName.trim() || newName.trim() === oldName) return;
+  const n = newName.trim();
+  if (n.includes("/")) { alert("「/」は使えません"); return; }
+
+  const parent = findNode(parentPath);
+  if (!parent) return;
+  const node = parent.children.find(c => c.name === oldName);
+  if (!node) return;
+  if (parent.children.some(c => c.name === n)) { alert("同じ名前があります"); return; }
+
+  node.name = n;
+  const newPath = parentPath ? parentPath + "/" + n : n;
+
+  Object.keys(assignments).forEach(id => {
+    const p = assignments[id];
+    if (p === path) assignments[id] = newPath;
+    else if (p.startsWith(path + "/")) assignments[id] = newPath + p.slice(path.length);
+  });
+  if (currentPath === path) currentPath = newPath;
+  else if (currentPath.startsWith(path + "/")) currentPath = newPath + currentPath.slice(path.length);
+
+  saveState();
+  renderMenu();
+  render();
+}
+
+function exportStructure() {
+  let lines = ["# 現在のフォルダ構造（tree風）", ""];
+  function walk(node, prefix, isLast, indent) {
+    (node.children || []).forEach((c, i) => {
+      const last = i === node.children.length - 1;
+      const branch = last ? "└── " : "├── ";
+      const p = prefix ? prefix + "/" + c.name : c.name;
+      lines.push(indent + branch + c.name);
+      const nextIndent = indent + (last ? "    " : "│   ");
+      walk(c, p, last, nextIndent);
+    });
+  }
+  lines.push("すべて");
+  walk(tree, "", true, "");
+  lines.push("");
+  lines.push("# --- urls.txt 形式 ---");
+  function walkUrls(node, prefix) {
+    (node.children || []).forEach(c => {
+      const p = prefix ? prefix + "/" + c.name : c.name;
+      lines.push("# folder: " + p);
+      all.filter(it => (assignments[it.id] || it.folder) === p)
+         .forEach(t => lines.push(t.url));
+      lines.push("");
+      walkUrls(c, p);
+    });
+  }
+  walkUrls(tree, "");
+  const w = window.open("", "_blank");
+  w.document.write("<pre style='font-family:consolas,monospace;font-size:13px'>" + lines.join("\\n").replace(/</g,"&lt;") + "</pre>");
+}
+
 load();
-</script></body></html>"""
+</script>
+</body>
+</html>
+'''
 
 
 
 
+def load_bookmarks():
+    p = ARCHIVE / "data" / "bookmarks.json"
+    if p.exists():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return []
+
+def save_bookmarks(items):
+    data_dir = ARCHIVE / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "bookmarks.json").write_text(
+        json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (data_dir / "folders.json").write_text(
+        json.dumps(sorted({it.get("folder") or DEFAULT_FOLDER for it in items}), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+def add_and_fetch_one(url_text: str, folder: str):
+    """1件追加して本文・メディアを即取得。item dict を返す。失敗時は None"""
+    url = normalize_url(url_text)
+    if not url:
+        return None, "URLが不正です"
+    tid = extract_id(url) or ""
+    folder = (folder or DEFAULT_FOLDER).strip() or DEFAULT_FOLDER
+
+    # urls.txt / catalog 更新
+    folders, items = load_catalog()
+    if folder not in folders:
+        folders.append(folder)
+    items = [it for it in items if it.get("id") != tid]
+    items.append({"id": tid, "url": url, "folder": folder})
+    write_urls_txt(items)
+    write_catalog(folders, items)
+
+    # 本文・メディア取得
+    ARCHIVE.mkdir(parents=True, exist_ok=True)
+    MEDIA.mkdir(parents=True, exist_ok=True)
+    text, media = fetch_and_save_media(url, tid)
+    item = {
+        "id": tid,
+        "url": url,
+        "folder": folder,
+        "text": text,
+        "media": media,
+    }
+
+    # bookmarks.json 更新
+    bookmarks = load_bookmarks()
+    bookmarks = [b for b in bookmarks if b.get("id") != tid]
+    bookmarks.append(item)
+    save_bookmarks(bookmarks)
+
+    # index.html が無ければ書く
+    if not (ARCHIVE / "index.html").exists():
+        (ARCHIVE / "index.html").write_text(inject_api_base(VIEWER_HTML), encoding="utf-8")
+        icon_src = ROOT / "icon"
+        icon_dst = ARCHIVE / "icon"
+        if icon_src.exists() and not icon_dst.exists():
+            shutil.copytree(icon_src, icon_dst)
+
+    return item, None
+
+
+class ArchiveHandler(SimpleHTTPRequestHandler):
+    """archive/ を配信 + /api/add /api/move"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(ARCHIVE), **kwargs)
+
+    def log_message(self, fmt, *args):
+        print(f"[http] {self.address_string()} {fmt % args}", flush=True)
+
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def _json(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self._cors()
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/health":
+            return self._json(200, {"ok": True, "service": "local"})
+        return super().do_GET()
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            return self._json(400, {"ok": False, "error": "JSON不正"})
+
+        if parsed.path == "/api/add":
+            url = (data.get("url") or "").strip()
+            folder = (data.get("folder") or DEFAULT_FOLDER).strip()
+            if not url:
+                return self._json(400, {"ok": False, "error": "url が空"})
+            print(f"[api/add] {url} -> {folder}", flush=True)
+            item, err = add_and_fetch_one(url, folder)
+            if err:
+                return self._json(400, {"ok": False, "error": err})
+            return self._json(200, {"ok": True, "item": item})
+
+        if parsed.path == "/api/move":
+            tid = str(data.get("id") or "")
+            folder = (data.get("folder") or DEFAULT_FOLDER).strip()
+            if not tid:
+                return self._json(400, {"ok": False, "error": "id が空"})
+            folders, items = load_catalog()
+            found = False
+            for it in items:
+                if it.get("id") == tid:
+                    it["folder"] = folder
+                    found = True
+            if not found:
+                return self._json(404, {"ok": False, "error": "見つかりません"})
+            if folder not in folders:
+                folders.append(folder)
+            write_urls_txt(items)
+            write_catalog(folders, items)
+            bookmarks = load_bookmarks()
+            for b in bookmarks:
+                if b.get("id") == tid:
+                    b["folder"] = folder
+            save_bookmarks(bookmarks)
+            return self._json(200, {"ok": True})
+
+        return self._json(404, {"ok": False, "error": "unknown api"})
 
 
 
+def find_cloudflared():
+    w = shutil.which("cloudflared")
+    if w:
+        return w
+    # Windows よくある場所
+    for p in [
+        Path(os.environ.get("ProgramFiles", r"C:\\Program Files")) / "cloudflared" / "cloudflared.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "cloudflared" / "cloudflared.exe",
+        ROOT / "cloudflared.exe",
+        ROOT / "cloudflared",
+    ]:
+        if p and Path(p).exists():
+            return str(p)
+    return None
+
+def start_cloudflared_tunnel(local_port=8080):
+    """quick tunnel を張り、公開 URL を返す（cloudflared が必要）"""
+    bin_path = find_cloudflared()
+    if not bin_path:
+        print("cloudflared 未インストール → Pages から PC の urls.txt 直書きは不可", flush=True)
+        print("  導入: https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/install-and-setup/installation/", flush=True)
+        print("  または: winget install Cloudflare.cloudflared", flush=True)
+        return None
+    cmd = [bin_path, "tunnel", "--url", f"http://127.0.0.1:{local_port}"]
+    print(f"> {' '.join(cmd)}", flush=True)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except Exception as e:
+        print(f"cloudflared 起動失敗: {e}", flush=True)
+        return None
+
+    public_url = None
+    import time
+    deadline = time.time() + 45
+    while time.time() < deadline:
+        line = proc.stdout.readline()
+        if not line:
+            if proc.poll() is not None:
+                break
+            continue
+        print(f"[cloudflared] {line.rstrip()}", flush=True)
+        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
+        if m:
+            public_url = m.group(0)
+            break
+    if not public_url:
+        print("トンネル URL を取得できませんでした", flush=True)
+        return None
+    print(f"=== トンネル URL: {public_url} ===", flush=True)
+    return public_url, proc
+
+def register_pc_with_worker(public_url: str):
+    api_base = get_api_base()
+    if not api_base:
+        print("Worker URL 不明（api_base.txt なし）→ 登録スキップ", flush=True)
+        return False
+    try:
+        req = urllib.request.Request(
+            api_base.rstrip("/") + "/api/register_pc",
+            data=json.dumps({"url": public_url}, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": "tweet-archive-py"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            print(f"PC 登録: {r.read().decode()[:200]}", flush=True)
+        return True
+    except Exception as e:
+        print(f"PC 登録失敗: {e}", flush=True)
+        return False
+
+def start_local_server(port=8080):
+    ARCHIVE.mkdir(parents=True, exist_ok=True)
+    (ARCHIVE / "data").mkdir(parents=True, exist_ok=True)
+    if not (ARCHIVE / "index.html").exists():
+        (ARCHIVE / "index.html").write_text(inject_api_base(VIEWER_HTML), encoding="utf-8")
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), ArchiveHandler)
+    except OSError as e:
+        print(f"ポート {port} を使えません: {e}", flush=True)
+        return None
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    print(f"=== ローカルサーバー起動: http://127.0.0.1:{port} ===", flush=True)
+    print("ブラウザで上記を開いて「＋ ツイート追加」すると即取得されます", flush=True)
+    return server
 
 
+# ---------- Cloudflare Worker（Pages から即取得用） ----------
+WORKER_DIR = ROOT / "worker"
+API_BASE_FILE = ROOT / "api_base.txt"
+WORKER_JS = '\nexport default {\n  async fetch(request, env, ctx) {\n    const url = new URL(request.url);\n    const cors = {\n      "Access-Control-Allow-Origin": "*",\n      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",\n      "Access-Control-Allow-Headers": "Content-Type",\n    };\n    if (request.method === "OPTIONS") {\n      return new Response(null, { status: 204, headers: cors });\n    }\n\n    const json = (obj, status = 200) =>\n      new Response(JSON.stringify(obj), {\n        status,\n        headers: { "Content-Type": "application/json; charset=utf-8", ...cors },\n      });\n\n    const kv = env.TWEET_ARCHIVE;\n    if (!kv) return json({ ok: false, error: "KV not bound" }, 500);\n\n    const getState = async () => {\n      const raw = await kv.get("state");\n      let st;\n      if (!raw) st = { bookmarks: [], tree: { name: "root", open: true, children: [] }, assignments: {} };\n      else {\n        try { st = JSON.parse(raw); } catch { st = { bookmarks: [], tree: { name: "root", open: true, children: [] }, assignments: {} }; }\n      }\n      st.pc_api_base = (await kv.get("pc_api_base")) || "";\n      st.pc_online = false;\n      if (st.pc_api_base) {\n        try {\n          const h = await fetch(st.pc_api_base.replace(/\\/$/, "") + "/api/health", {\n            signal: AbortSignal.timeout(2500),\n          });\n          st.pc_online = h.ok;\n        } catch { st.pc_online = false; }\n      }\n      return st;\n    };\n    const putState = async (st) => {\n      const copy = { ...st };\n      delete copy.pc_api_base;\n      delete copy.pc_online;\n      await kv.put("state", JSON.stringify(copy));\n    };\n\n    const extractId = (text) => {\n      const s = (text || "").trim();\n      const m = s.match(/\\/status\\/(\\d+)/);\n      if (m) return m[1];\n      if (/^\\d+$/.test(s)) return s;\n      return null;\n    };\n\n    const fetchTweet = async (tid) => {\n      const api = `https://cdn.syndication.twimg.com/tweet-result?id=${tid}&lang=ja&token=x`;\n      const r = await fetch(api, { headers: { "User-Agent": "Mozilla/5.0" } });\n      if (!r.ok) throw new Error("syndication HTTP " + r.status);\n      const data = await r.json();\n      if (data.__typename === "TweetTombstone") return { text: "", media: [] };\n      const text = data.text || "";\n      const medias = data.mediaDetails || data.photos || [];\n      const media = [];\n      for (const m of medias) {\n        if (!m || typeof m !== "object") continue;\n        let murl = m.media_url_https || m.url || "";\n        if (!murl || !murl.includes("pbs.twimg.com")) continue;\n        if (!murl.includes("name=") && !murl.includes("format=")) murl += "?name=large";\n        const type = (m.type === "video" || murl.endsWith(".mp4")) ? "video" : "image";\n        media.push({ type, path: murl, url: murl });\n      }\n      return { text, media };\n    };\n\n    // PC ローカルAPIへ中継（トンネルURL）\n    const proxyToPc = async (path, bodyObj) => {\n      const base = (await kv.get("pc_api_base")) || "";\n      if (!base) return null;\n      try {\n        const r = await fetch(base.replace(/\\/$/, "") + path, {\n          method: "POST",\n          headers: { "Content-Type": "application/json" },\n          body: JSON.stringify(bodyObj || {}),\n          signal: AbortSignal.timeout(120000),\n        });\n        const data = await r.json().catch(() => ({}));\n        if (!r.ok) return { ok: false, error: data.error || ("PC HTTP " + r.status), via: "pc" };\n        return { ...data, via: "pc" };\n      } catch (e) {\n        return { ok: false, error: String(e), via: "pc", offline: true };\n      }\n    };\n\n    try {\n      if (url.pathname === "/api/health" && request.method === "GET") {\n        return json({ ok: true, service: "worker" });\n      }\n\n      if (url.pathname === "/api/register_pc" && request.method === "POST") {\n        const body = await request.json();\n        const pc = (body.url || "").trim().replace(/\\/$/, "");\n        if (!pc.startsWith("http")) return json({ ok: false, error: "url invalid" }, 400);\n        await kv.put("pc_api_base", pc);\n        return json({ ok: true, pc_api_base: pc });\n      }\n\n      if (url.pathname === "/api/unregister_pc" && request.method === "POST") {\n        await kv.delete("pc_api_base");\n        return json({ ok: true });\n      }\n\n      if (url.pathname === "/api/state" && request.method === "GET") {\n        return json(await getState());\n      }\n\n      if (url.pathname === "/api/state" && request.method === "POST") {\n        // 可能なら PC へも伝えるが、基本は KV\n        const body = await request.json();\n        const st = await getState();\n        if (body.tree) st.tree = body.tree;\n        if (body.assignments) st.assignments = body.assignments;\n        if (body.bookmarks) st.bookmarks = body.bookmarks;\n        await putState(st);\n        return json({ ok: true });\n      }\n\n      if (url.pathname === "/api/add" && request.method === "POST") {\n        const body = await request.json();\n        // 1) PC がオンラインなら PC に書いて urls.txt 更新\n        const proxied = await proxyToPc("/api/add", body);\n        if (proxied && proxied.ok) {\n          // KV 側も合わせておく\n          try {\n            const st = await getState();\n            const item = proxied.item;\n            if (item) {\n              st.bookmarks = (st.bookmarks || []).filter((b) => b.id !== item.id);\n              st.bookmarks.push(item);\n              st.assignments = st.assignments || {};\n              st.assignments[item.id] = item.folder || body.folder || "未分類";\n              await putState(st);\n            }\n          } catch (e) {}\n          return json(proxied);\n        }\n        // 2) PC オフライン → Worker だけで取得・KV保存\n        const raw = (body.url || "").trim();\n        const folder = (body.folder || "未分類").trim() || "未分類";\n        const tid = extractId(raw);\n        if (!tid) return json({ ok: false, error: "URL不正" }, 400);\n        const twUrl = raw.startsWith("http") ? raw.split("?")[0].split("#")[0] : `https://x.com/i/status/${tid}`;\n        const { text, media } = await fetchTweet(tid);\n        const item = { id: tid, url: twUrl, folder, text, media };\n        const st = await getState();\n        st.bookmarks = (st.bookmarks || []).filter((b) => b.id !== tid);\n        st.bookmarks.push(item);\n        st.assignments = st.assignments || {};\n        st.assignments[tid] = folder;\n        if (!st.tree) st.tree = { name: "root", open: true, children: [] };\n        const ensureFolder = (name) => {\n          const parts = String(name).split("/").filter(Boolean);\n          let node = st.tree;\n          for (const p of parts) {\n            if (!node.children) node.children = [];\n            let ch = node.children.find((x) => x.name === p);\n            if (!ch) { ch = { name: p, open: true, children: [] }; node.children.push(ch); }\n            node = ch;\n          }\n        };\n        ensureFolder(folder);\n        await putState(st);\n        return json({\n          ok: true,\n          item,\n          via: "worker",\n          warning: "PCオフラインのため urls.txt には未反映。python 起動＋トンネル接続後に同期されます",\n        });\n      }\n\n      if (url.pathname === "/api/move" && request.method === "POST") {\n        const body = await request.json();\n        const proxied = await proxyToPc("/api/move", body);\n        if (proxied && proxied.ok) {\n          try {\n            const st = await getState();\n            const tid = String(body.id || "");\n            const folder = (body.folder || "未分類").trim() || "未分類";\n            for (const b of st.bookmarks || []) {\n              if (b.id === tid) b.folder = folder;\n            }\n            st.assignments = st.assignments || {};\n            st.assignments[tid] = folder;\n            await putState(st);\n          } catch (e) {}\n          return json(proxied);\n        }\n        const tid = String(body.id || "");\n        const folder = (body.folder || "未分類").trim() || "未分類";\n        if (!tid) return json({ ok: false, error: "id空" }, 400);\n        const st = await getState();\n        let found = false;\n        for (const b of st.bookmarks || []) {\n          if (b.id === tid) { b.folder = folder; found = true; }\n        }\n        if (!found) return json({ ok: false, error: "not found" }, 404);\n        st.assignments = st.assignments || {};\n        st.assignments[tid] = folder;\n        await putState(st);\n        return json({ ok: true, via: "worker", warning: "PCオフラインのため urls.txt 未反映" });\n      }\n\n      if (url.pathname === "/api/sync" && request.method === "POST") {\n        const body = await request.json();\n        const st = await getState();\n        if (Array.isArray(body.bookmarks)) st.bookmarks = body.bookmarks;\n        if (body.tree) st.tree = body.tree;\n        if (body.assignments) st.assignments = body.assignments;\n        await putState(st);\n        return json({ ok: true, count: (st.bookmarks || []).length });\n      }\n\n      return json({ ok: false, error: "not found", path: url.pathname }, 404);\n    } catch (e) {\n      return json({ ok: false, error: String(e) }, 500);\n    }\n  },\n};\n'
+def write_worker_files(kv_id: str = "REPLACE_ME"):
+    WORKER_DIR.mkdir(parents=True, exist_ok=True)
+    (WORKER_DIR / "worker.js").write_text(WORKER_JS.strip() + "\n", encoding="utf-8")
+    toml = (
+        'name = "tweet-archive-api"\n'
+        'main = "worker.js"\n'
+        'compatibility_date = "2024-11-01"\n\n'
+        '[vars]\n'
+        'GITHUB_REPO = "ghostvillager/TweetArchive"\n'
+        'GITHUB_PATH = "urls.txt"\n'
+        'GITHUB_BRANCH = "main"\n\n'
+        '[[kv_namespaces]]\n'
+        'binding = "TWEET_ARCHIVE"\n'
+        f'id = "{kv_id}"\n'
+    )
+    (WORKER_DIR / "wrangler.toml").write_text(toml, encoding="utf-8")
 
 
+def setup_github_secret(base):
+    """github_token.txt があれば Worker に GITHUB_TOKEN を入れる"""
+    token_file = ROOT / "github_token.txt"
+    if not token_file.exists():
+        print("github_token.txt なし → Pages から GitHub urls.txt への書き込みはスキップ", flush=True)
+        print("  用意する場合: GitHub PAT を github_token.txt に1行で保存して再実行", flush=True)
+        return False
+    token = token_file.read_text(encoding="utf-8").strip()
+    if not token:
+        return False
+    # wrangler secret put は対話なのでパイプで渡す
+    cmd = base + ["secret", "put", "GITHUB_TOKEN", "--name", "tweet-archive-api"]
+    # 新しい wrangler は cwd=worker で
+    print("> wrangler secret put GITHUB_TOKEN", flush=True)
+    try:
+        r = subprocess.run(
+            base + ["secret", "put", "GITHUB_TOKEN"],
+            cwd=str(WORKER_DIR),
+            input=token + "\n",
+            text=True,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        print(r.stdout or "", flush=True)
+        print(r.stderr or "", flush=True)
+        # リポジトリ名も var として toml に書く
+        return r.returncode == 0
+    except Exception as e:
+        print(f"secret 設定失敗: {e}", flush=True)
+        return False
+
+def run_cmd(base, args, cwd=None):
+    cmd = base + args
+    print(f"> {' '.join(cmd)}", flush=True)
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.stdout:
+            print(r.stdout, flush=True)
+        if r.stderr:
+            print(r.stderr, flush=True)
+        return r.returncode == 0, (r.stdout or "") + "\n" + (r.stderr or "")
+    except Exception as e:
+        print(f"実行エラー: {e}", flush=True)
+        return False, str(e)
+
+def ensure_kv_namespace(base):
+    import re as _re
+    ok, out = run_cmd(base, ["kv", "namespace", "list"])
+    for line in out.splitlines():
+        if "tweet-archive" in line.lower():
+            m = _re.search(r'([0-9a-f]{32})', line, _re.I)
+            if m:
+                print(f"既存 KV 使用: {m.group(1)}", flush=True)
+                return m.group(1)
+    try:
+        # list が JSON の場合
+        text = out.strip()
+        if "[" in text:
+            data = json.loads(text[text.index("["):])
+            if isinstance(data, list):
+                for ns in data:
+                    title = str(ns.get("title", ""))
+                    if "tweet-archive" in title.lower():
+                        return ns.get("id")
+    except Exception:
+        pass
+    ok, out = run_cmd(base, ["kv", "namespace", "create", "tweet-archive"])
+    m = _re.search(r'id\s*=\s*"([0-9a-f]{32})"', out, _re.I)
+    if not m:
+        m = _re.search(r'([0-9a-f]{32})', out, _re.I)
+    if m:
+        print(f"KV 作成: {m.group(1)}", flush=True)
+        return m.group(1)
+    print("KV ID を自動取得できませんでした", flush=True)
+    return None
+
+def deploy_worker_and_get_url():
+    base = find_wrangler()
+    if not base:
+        print("wrangler なし。Worker スキップ", flush=True)
+        return None
+    print("=== Worker 用 KV / デプロイ ===", flush=True)
+    run_cmd(base, ["login"])
+    kv_id = ensure_kv_namespace(base)
+    if not kv_id:
+        write_worker_files("REPLACE_ME")
+        print("KV 作成失敗。Cloudflare ダッシュボードで KV を作成し worker/wrangler.toml の id を埋めて再実行", flush=True)
+        return None
+    write_worker_files(kv_id)
+    ok, out = run_cmd(base, ["deploy"], cwd=str(WORKER_DIR))
+    if not ok:
+        print("Worker デプロイ失敗", flush=True)
+        return None
+    setup_github_secret(base)
+    import re as _re
+    m = _re.search(r'https://[a-z0-9.-]+\.workers\.dev', out, _re.I)
+    if m:
+        url = m.group(0).rstrip("/")
+        API_BASE_FILE.write_text(url + "\n", encoding="utf-8")
+        print(f"=== Worker URL: {url} ===", flush=True)
+        return url
+    if API_BASE_FILE.exists():
+        return API_BASE_FILE.read_text(encoding="utf-8").strip()
+    print("Worker URL 検出失敗。api_base.txt に URL を書いて再実行可", flush=True)
+    return None
+
+def get_api_base():
+    if API_BASE_FILE.exists():
+        u = API_BASE_FILE.read_text(encoding="utf-8").strip()
+        if u.startswith("http"):
+            return u
+    return ""
 
 
+def pull_and_merge_from_worker(api_base: str):
+    """Worker(KV) の追加分を urls.txt / catalog に取り込む"""
+    if not api_base:
+        return
+    try:
+        req = urllib.request.Request(
+            api_base.rstrip("/") + "/api/state",
+            headers={"User-Agent": "tweet-archive-py"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            st = json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        print(f"Worker からの取得失敗: {e}", flush=True)
+        return
+
+    remote_items = st.get("bookmarks") or []
+    if not remote_items:
+        print("Worker に bookmarks なし", flush=True)
+        return
+
+    folders, local_items = load_catalog()
+    by_id = {it.get("id"): it for it in local_items if it.get("id")}
+    added = 0
+    updated = 0
+    for rit in remote_items:
+        tid = rit.get("id") or extract_id(rit.get("url") or "")
+        if not tid:
+            continue
+        folder = rit.get("folder") or DEFAULT_FOLDER
+        url = rit.get("url") or f"https://x.com/i/status/{tid}"
+        if folder not in folders:
+            folders.append(folder)
+        if tid in by_id:
+            # フォルダだけリモート優先で更新（ユーザーが Pages で移動した分）
+            if by_id[tid].get("folder") != folder:
+                by_id[tid]["folder"] = folder
+                updated += 1
+        else:
+            local_items.append({"id": tid, "url": url, "folder": folder})
+            by_id[tid] = local_items[-1]
+            added += 1
+
+    write_urls_txt(local_items)
+    write_catalog(folders, local_items)
+    print(f"Worker → urls.txt 反映: 追加 {added} / フォルダ更新 {updated}", flush=True)
+
+def inject_api_base(html: str) -> str:
+
+    return html.replace("__API_BASE__", get_api_base())
+
+def build_tree_from_folders(folder_names):
+    """フラットなフォルダ名リストからツリーを作る（'親/子' も階層化）"""
+    root = {"name": "root", "open": True, "children": []}
+
+    def ensure_path(parts):
+        node = root
+        for p in parts:
+            if not p:
+                continue
+            if "children" not in node or node["children"] is None:
+                node["children"] = []
+            found = None
+            for ch in node["children"]:
+                if ch.get("name") == p:
+                    found = ch
+                    break
+            if not found:
+                found = {"name": p, "open": True, "children": []}
+                node["children"].append(found)
+            node = found
+        return node
+
+    for name in sorted(set(folder_names)):
+        name = (name or DEFAULT_FOLDER).strip() or DEFAULT_FOLDER
+        parts = [x for x in name.replace("\\", "/").split("/") if x]
+        ensure_path(parts)
+    return root
+
+def sync_bookmarks_to_worker(api_base: str):
+    """urls.txt / bookmarks のフォルダ構造ごと Worker に載せる"""
+    if not api_base:
+        return
+    items = load_bookmarks()
+    if not items:
+        rows = parse_urls_txt(URLS_PATH)
+        items = []
+        for u, f in rows:
+            tid = extract_id(u) or ""
+            text, media = "", []
+            # 既に archive にあれば使う（再取得はしない）
+            items.append({"id": tid, "url": u, "folder": f, "text": text, "media": media})
+        # bookmarks.json を優先して読み直し
+        items2 = load_bookmarks()
+        if items2:
+            items = items2
+
+    # urls.txt からもフォルダ一覧を拾う
+    rows = parse_urls_txt(URLS_PATH)
+    folder_set = set()
+    assignments = {}
+    for u, f in rows:
+        f = f or DEFAULT_FOLDER
+        folder_set.add(f)
+        tid = extract_id(u) or ""
+        if tid:
+            assignments[tid] = f
+    for it in items:
+        f = it.get("folder") or DEFAULT_FOLDER
+        folder_set.add(f)
+        tid = it.get("id") or ""
+        if tid:
+            assignments[tid] = f
+            it["folder"] = f
+
+    tree = build_tree_from_folders(folder_set)
+    payload = {
+        "bookmarks": items,
+        "tree": tree,
+        "assignments": assignments,
+    }
+    try:
+        req = urllib.request.Request(
+            api_base.rstrip("/") + "/api/sync",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": "tweet-archive-py"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60) as r:
+            print(f"Worker 同期: {r.read().decode()[:300]}", flush=True)
+            print(f"  folders={len(folder_set)} bookmarks={len(items)}", flush=True)
+    except Exception as e:
+        print(f"Worker 同期失敗（後で Pages から追加可）: {e}", flush=True)
 
 
 def find_wrangler():
@@ -296,6 +1331,15 @@ def run_wrangler(cmd_args):
         return False
 
 def do_fetch_and_deploy():
+    print("=== Worker (Pages即取得) 準備 ===", flush=True)
+    api_base = deploy_worker_and_get_url()
+    if api_base:
+        print(f"API_BASE = {api_base}", flush=True)
+        print("=== Worker → urls.txt 取り込み ===", flush=True)
+        pull_and_merge_from_worker(api_base)
+    else:
+        print("Worker 未設定。ローカル http://127.0.0.1:8080 では即取得できます", flush=True)
+
     print("=== 取得開始 ===", flush=True)
     rows = parse_urls_txt(URLS_PATH)
     if not rows:
@@ -321,9 +1365,15 @@ def do_fetch_and_deploy():
             "media": media,
         })
 
-    (data_dir / "bookmarks.json").write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-    (data_dir / "folders.json").write_text(json.dumps(sorted({it["folder"] for it in items}), ensure_ascii=False, indent=2), encoding="utf-8")
-    (ARCHIVE / "index.html").write_text(VIEWER_HTML, encoding="utf-8")
+    (data_dir / "bookmarks.json").write_text(
+        json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (data_dir / "folders.json").write_text(
+        json.dumps(sorted({it["folder"] for it in items}), ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
+    (ARCHIVE / "index.html").write_text(inject_api_base(VIEWER_HTML), encoding="utf-8")
+
     # icon フォルダをコピー
     icon_src = ROOT / "icon"
     icon_dst = ARCHIVE / "icon"
@@ -334,10 +1384,16 @@ def do_fetch_and_deploy():
         print("icon/ をコピー", flush=True)
     print("archive/ 生成完了（メディアも保存）", flush=True)
 
+    # Worker に同期（Pages 側で同じデータを見られるように）
+    api_base = get_api_base()
+    if api_base:
+        print("=== Worker へ同期 ===", flush=True)
+        sync_bookmarks_to_worker(api_base)
+
     print("=== wrangler を探しています ===", flush=True)
     base = find_wrangler()
     if not base:
-        print("wrangler が見つかりませんでした。", flush=True)
+        print("wrangler が見つかりませんでした。ローカルの archive/ は生成済みです。", flush=True)
         return False
     print(f"使用: {' '.join(base)}", flush=True)
 
@@ -345,7 +1401,11 @@ def do_fetch_and_deploy():
     run_wrangler(base + ["login"])
 
     print("=== デプロイ ===", flush=True)
-    ok = run_wrangler(base + ["pages", "deploy", "archive", "--project-name", "my-tweet-archive-cgv", "--commit-dirty=true"])
+    ok = run_wrangler(base + [
+        "pages", "deploy", "archive",
+        "--project-name", "my-tweet-archive-cgv",
+        "--commit-dirty=true"
+    ])
     if ok:
         print("=== デプロイ完了 ===", flush=True)
         print("https://my-tweet-archive-cgv.pages.dev", flush=True)
@@ -366,7 +1426,9 @@ class App(tk.Tk):
         top.pack(fill="x")
         ttk.Label(top, text="フォルダ").pack(side="left")
         self.folder_var = tk.StringVar(value=self.folders[0])
-        self.folder_combo = ttk.Combobox(top, textvariable=self.folder_var, values=self.folders, state="readonly", width=32)
+        self.folder_combo = ttk.Combobox(
+            top, textvariable=self.folder_var, values=self.folders, state="readonly", width=32
+        )
         self.folder_combo.pack(side="left", padx=8)
         ttk.Button(top, text="フォルダ追加", command=self.add_folder).pack(side="left")
 
@@ -395,6 +1457,28 @@ class App(tk.Tk):
 
         self.refresh_list()
         self.auto_save()
+        # ローカルサーバー起動（ブラウザから即取得できるように）
+        self.server = start_local_server(8080)
+        self.tunnel_proc = None
+        if self.server:
+            self.status.configure(text="http://127.0.0.1:8080 で即取得可")
+            try:
+                import webbrowser
+                webbrowser.open("http://127.0.0.1:8080")
+            except Exception:
+                pass
+            # Pages から urls.txt 直書き用トンネル
+            def _tunnel():
+                result = start_cloudflared_tunnel(8080)
+                if not result:
+                    return
+                public_url, proc = result
+                self.tunnel_proc = proc
+                register_pc_with_worker(public_url)
+                self.after(0, lambda: self.status.configure(
+                    text="Pages連携ON " + public_url[:40]
+                ))
+            threading.Thread(target=_tunnel, daemon=True).start()
         self.after(500, self.auto_do_all)
 
     def refresh_list(self):
@@ -452,7 +1536,9 @@ class App(tk.Tk):
         self.status.configure(text="自動実行中...")
         def worker():
             ok = do_fetch_and_deploy()
-            self.after(0, lambda: self.status.configure(text="配信完了" if ok else "配信失敗（cmd確認）"))
+            self.after(0, lambda: self.status.configure(
+                text="配信完了" if ok else "配信失敗（cmd確認）"
+            ))
         threading.Thread(target=worker, daemon=True).start()
 
 def main():
