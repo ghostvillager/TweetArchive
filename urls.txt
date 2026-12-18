@@ -1,5 +1,4 @@
-# urls.txt — GUI自動更新
-# folder: 名前 の下のURLがそのフォルダ
+# urls.txt — 自動更新
 
 # folder: 冬コミ
 https://x.com/whitecrossload/status/2125870173441946086

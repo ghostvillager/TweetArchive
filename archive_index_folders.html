@@ -39,7 +39,7 @@
     const qEl=document.getElementById("q");
     const foldersEl=document.getElementById("folders");
     let items=[], folder="__all__", folders=["__all__"];
-    const esc=s=>String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+    const esc=s=>String(s).replace(/&/g,"&").replace(/</g,"<").replace(/>/g,">").replace(/"/g,""");
     const src=p=>{if(!p)return"";return/^https?:\/\//i.test(p)?p:p.replace(/^\//,"")};
     const isVideo=u=>/\.(mp4|webm|mov)($|\?)/i.test(u||"");
     const label=f=>f==="__all__"?"すべて":f;

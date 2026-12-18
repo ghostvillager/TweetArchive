@@ -1,64 +1,92 @@
 <!DOCTYPE html>
-<html lang="ja">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Tweet Archive</title>
-  <style>
-    :root{--bg:#0f1419;--card:#1a2332;--text:#e7e9ea;--muted:#8b98a5;--accent:#1d9bf0;--border:#2f3336}
-    *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);line-height:1.5}
-    header{position:sticky;top:0;z-index:10;background:rgba(15,20,25,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--border);padding:12px 16px}
-    h1{margin:0 0 8px;font-size:1.1rem}
-    input[type=search]{width:100%;max-width:480px;padding:10px 12px;border-radius:999px;border:1px solid var(--border);background:var(--card);color:var(--text);outline:none}
-    input[type=search]:focus{border-color:var(--accent)}
-    .meta{color:var(--muted);font-size:.85rem;margin-top:6px}
-    main{max-width:720px;margin:0 auto;padding:16px}
-    .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px;margin-bottom:12px}
-    .author{font-weight:700}.handle,.date{color:var(--muted);font-size:.9rem}
-    .text{white-space:pre-wrap;word-break:break-word;margin:8px 0}
-    .media{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:6px;margin-top:8px}
-    .media img,.media video{width:100%;border-radius:8px;background:#000;display:block;max-height:420px}
-    a.orig{color:var(--accent);font-size:.85rem;text-decoration:none}a.orig:hover{text-decoration:underline}
-    .empty,.error{text-align:center;color:var(--muted);padding:40px 16px}
-  </style>
-</head>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tweet Archive</title>
+<style>
+*{box-sizing:border-box}
+body{font-family:"Segoe UI",Tahoma,sans-serif;margin:0;background:#f0f0f0;color:#222}
+.toolbar{display:flex;align-items:center;gap:8px;padding:4px 8px;background:#e0e0e0;border-bottom:1px solid #bbb;position:sticky;top:0;z-index:30}
+.toolbar button{background:#fff;border:1px solid #999;padding:3px 10px;cursor:pointer;border-radius:2px;font-size:13px}
+.container{display:flex}
+.sidebar{width:180px;min-width:180px;background:#fff;border-right:1px solid #ccc;height:calc(100vh - 33px);overflow:auto;position:sticky;top:33px;padding:4px 0}
+.sidebar .item{display:flex;align-items:center;gap:4px;padding:3px 8px;cursor:pointer;font-size:13px;user-select:none}
+.sidebar .item:hover{background:#e5f3ff}
+.sidebar .item.active{background:#cce8ff}
+.sidebar img{width:16px;height:16px}
+.tri{width:12px;display:inline-block;font-size:10px;color:#666}
+.main{flex:1;padding:8px 8px 8px 12px}
+.timeline{width:100%;max-width:520px}
+.tweet{background:#fff;margin:0 0 8px 0;padding:8px;border:1px solid #ccc;border-radius:3px}
+.tweet .text{white-space:pre-wrap;line-height:1.35;font-size:13px;border:1px solid #e0e0e0;padding:6px;background:#fafafa;border-radius:2px;margin-bottom:6px}
+.media{display:flex;flex-wrap:wrap;gap:4px}
+.media img,.media video{max-width:100%;max-height:240px;border-radius:2px}
+.ctx{position:fixed;background:#fff;border:1px solid #aaa;box-shadow:2px 2px 4px rgba(0,0,0,.2);z-index:100;display:none;min-width:140px}
+.ctx div{padding:4px 12px;cursor:pointer;font-size:13px}
+.ctx div:hover{background:#e5f3ff}
+@media (max-width:700px){
+  .container{flex-direction:column}
+  .sidebar{width:100%;min-width:0;height:auto;position:static;display:flex;overflow-x:auto;border-right:0;border-bottom:1px solid #ccc}
+  .main{padding:6px}
+  .timeline{max-width:100%}
+}
+</style></head>
 <body>
-  <header>
-    <h1>Tweet Archive</h1>
-    <input type="search" id="q" placeholder="本文・作者・ハンドルで検索" autocomplete="off" />
-    <div class="meta" id="stats">読み込み中…</div>
-  </header>
-  <main id="list"></main>
-  <script>
-    const listEl=document.getElementById("list"),statsEl=document.getElementById("stats"),qEl=document.getElementById("q");
-    let items=[];
-    const esc=s=>String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
-    const src=p=>{if(!p)return"";return/^https?:\/\//i.test(p)?p:p.replace(/^\//,"")};
-    const isVideo=u=>/\.(mp4|webm|mov)($|\?)/i.test(u||"");
-    function render(filter){
-      const f=(filter||"").trim().toLowerCase();
-      const filtered=!f?items:items.filter(it=>[it.text,it.author,it.handle,it.id].join(" ").toLowerCase().includes(f));
-      statsEl.textContent=f?`${filtered.length} / ${items.length} 件`:`${items.length} 件`;
-      if(!filtered.length){listEl.innerHTML='<div class="empty">該当なし</div>';return}
-      listEl.innerHTML=filtered.map(it=>{
-        const media=(it.images||[]).map(u=>{
-          const s=esc(src(u));
-          return isVideo(u)?`<video controls preload="metadata" src="${s}"></video>`
-            :`<a href="${s}" target="_blank" rel="noopener"><img src="${s}" loading="lazy" alt="" /></a>`;
-        }).join("");
-        return `<article class="card"><div><span class="author">${esc(it.author||"")}</span>
-          <span class="handle">@${esc(it.handle||"")}</span>
-          <span class="date"> · ${esc(it.date||"")}</span></div>
-          <div class="text">${esc(it.text||"")}</div>
-          ${media?`<div class="media">${media}</div>`:""}
-          <a class="orig" href="${esc(it.url||"#")}" target="_blank" rel="noopener">元ツイート</a></article>`;
-      }).join("");
-    }
-    fetch("data/bookmarks.json",{cache:"no-cache"}).then(r=>{
-      if(!r.ok)throw new Error("bookmarks.json を読めません");return r.json();
-    }).then(data=>{items=Array.isArray(data)?data:[];render("")})
-    .catch(e=>{statsEl.textContent="エラー";listEl.innerHTML=`<div class="error">${esc(e.message)}</div>`});
-    qEl.addEventListener("input",()=>render(qEl.value));
-  </script>
-</body>
-</html>
+<div class="toolbar">
+  <button onclick="location.reload()">↻ 更新</button>
+  <span style="margin-left:6px;font-weight:bold">Tweet Archive</span>
+</div>
+<div class="container">
+  <div class="sidebar" id="menu" oncontextmenu="showCtx(event)"></div>
+  <div class="main">
+    <div class="timeline" id="content"></div>
+  </div>
+</div>
+<div class="ctx" id="ctx">
+  <div onclick="alert('フォルダ追加はPCの tweet_archive.py で行ってください')">新しいフォルダ</div>
+  <div onclick="alert('削除はPC側で')">削除</div>
+  <div onclick="alert('コピー')">コピー</div>
+  <div onclick="alert('貼り付け')">貼り付け</div>
+</div>
+<script>
+let all=[],current="all";
+async function load(){
+  const r=await fetch("data/bookmarks.json?"+Date.now());
+  all=await r.json();
+  const fs=["all",...new Set(all.map(x=>x.folder||"未分類"))];
+  const menu=document.getElementById("menu");
+  menu.innerHTML="";
+  fs.forEach(f=>{
+    const div=document.createElement("div");
+    div.className="item";
+    div.innerHTML=`<span class="tri">▶</span><img src="icon/folder.ico" onerror="this.style.display=\'none\'"> <span>${f==="all"?"すべて":f}</span>`;
+    div.onclick=()=>{current=f;render()};
+    menu.appendChild(div);
+  });
+  render();
+}
+function render(){
+  document.querySelectorAll(".sidebar .item").forEach(el=>{
+    const name=el.querySelectorAll("span")[1].textContent;
+    el.classList.toggle("active",(name==="すべて"&&current==="all")||name===current);
+  });
+  const content=document.getElementById("content");
+  const items=current==="all"?all:all.filter(x=>(x.folder||"未分類")===current);
+  const valid=items.filter(it=>(it.text&&it.text.trim())||(it.media&&it.media.length));
+  content.innerHTML=valid.map(it=>{
+    let media="";
+    (it.media||[]).forEach(m=>{
+      if(m.type==="video") media+=`<video src="${m.path}" controls style="max-width:100%"></video>`;
+      else media+=`<img src="${m.path}" loading="lazy">`;
+    });
+    const textHtml=it.text?`<div class="text">${it.text.replace(/</g,"<")}</div>`:"";
+    return `<div class="tweet">${textHtml}<div class="media">${media}</div></div>`;
+  }).join("")||"<p style='color:#888;padding:12px'>なし</p>";
+}
+function showCtx(e){
+  e.preventDefault();
+  const c=document.getElementById("ctx");
+  c.style.left=e.pageX+"px";
+  c.style.top=e.pageY+"px";
+  c.style.display="block";
+}
+document.addEventListener("click",()=>document.getElementById("ctx").style.display="none");
+load();
+</script></body></html>
