@@ -14,7 +14,7 @@ body{font-family:"MS UI Gothic","Segoe UI",Tahoma,sans-serif;background:#f0f0f0;
 .container{display:flex;min-height:calc(100vh - 33px)}
 .sidebar{width:240px;min-width:240px;background:#fff;border-right:1px solid #ccc;overflow:auto;position:sticky;top:33px;height:calc(100vh - 33px);padding:4px 0}
 .sidebar .node{user-select:none}
-.sidebar .row{display:flex;align-items:center;gap:2px;padding:3px 4px 3px 2px;cursor:pointer;white-space:nowrap}
+.sidebar .row{display:flex;align-items:center;gap:4px;padding:3px 6px 3px 4px;cursor:pointer;white-space:nowrap}
 .sidebar .row:hover{background:#e5f3ff}
 .sidebar .row.active{background:#cce8ff}
 .sidebar .row.drag-over{background:#b8e0ff;outline:1px dashed #39f}
@@ -28,13 +28,13 @@ body{font-family:"MS UI Gothic","Segoe UI",Tahoma,sans-serif;background:#f0f0f0;
 .sidebar .add-btn:hover{background:#e5f3ff;border-color:#66a}
 .main{flex:1;padding:8px 10px;overflow:auto}
 .timeline{max-width:480px}
-.tweet{background:#fff;margin:0 0 8px 0;padding:8px;border:1px solid #ccc;border-radius:3px;cursor:grab;position:relative}
+.tweet{background:#fff;margin:0 0 8px 0;padding:8px 8px 8px 28px;border:1px solid #ccc;border-radius:3px;cursor:grab;position:relative}
 .tweet:active{cursor:grabbing}
 .tweet.dragging{opacity:0.45}
 .tweet.selected{outline:2px solid #39f;background:#eef6ff}
-.tweet .sel{position:absolute;top:6px;left:6px;width:18px;height:18px;z-index:2}
+.tweet .sel{position:absolute;top:8px;left:6px;width:16px;height:16px;z-index:2;margin:0;cursor:pointer}
 .sidebar .row.selected{background:#ffd8d8}
-.sidebar .row .fsel{margin-right:2px;flex-shrink:0}
+.sidebar .row .fsel{margin:0 2px 0 0;flex-shrink:0;width:14px;height:14px;cursor:pointer}
 .toolbar .hint{font-size:11px;color:#666;margin-left:6px}
 .tweet .text{white-space:pre-wrap;line-height:1.4;font-size:13px;border:1px solid #ddd;padding:6px 8px;background:#fafafa;border-radius:2px;margin-bottom:6px}
 .tweet .media{display:flex;flex-wrap:wrap;gap:4px}
@@ -52,15 +52,21 @@ body{font-family:"MS UI Gothic","Segoe UI",Tahoma,sans-serif;background:#f0f0f0;
   .main{padding:6px}
   .timeline{max-width:100%}
 }
+body.app-mode .sidebar{display:none!important}
+body.app-mode .container{display:block}
+body.app-mode .main{padding:8px 10px;max-width:100%}
+body.app-mode .timeline{max-width:100%}
+body.app-mode .pathbar{font-size:13px;font-weight:600;padding:4px 0 8px}
+body.app-mode .toolbar .title{display:none}
 </style>
 </head>
 <body>
 <div class="toolbar">
   <button onclick="location.reload()">↻ 更新</button>
   <button onclick="addTweet()">＋ ツイート追加</button>
-  <button onclick="addFolder(currentPath)">＋ フォルダ</button>
-  <button onclick="deleteSelected()" style="color:#a00">選択を削除</button>
-  <button onclick="exportStructure()" title="urls.txt形式で表示">構造を表示</button>
+  <button id="btnAddFolder" onclick="addFolder(currentPath)">＋ フォルダ</button>
+  <button id="btnDelete" onclick="deleteSelected()" style="color:#a00">選択を削除</button>
+  <button id="btnStructure" onclick="exportStructure()" title="urls.txt形式で表示">構造を表示</button>
   <span class="title">Tweet Archive</span>
 </div>
 <div class="container">
@@ -84,6 +90,29 @@ let assignments = {};
 let currentPath = "";
 let dragType = null;
 let dragId = null;
+let _pollTimer = null;
+let _lastStateHash = "";
+
+const IS_APP = (function(){
+  try {
+    if (new URLSearchParams(location.search).get("app") === "1") return true;
+  } catch(e){}
+  return false;
+})();
+function applyAppChrome() {
+  if (!IS_APP) return;
+  if (document.body) document.body.classList.add("app-mode");
+  const btnAddFolder = document.getElementById("btnAddFolder");
+  const btnStructure = document.getElementById("btnStructure");
+  const btnDelete = document.getElementById("btnDelete");
+  if (btnAddFolder) btnAddFolder.style.display = "none";
+  if (btnStructure) btnStructure.style.display = "none";
+  if (btnDelete) btnDelete.textContent = "削除";
+}
+if (IS_APP && document.body) applyAppChrome();
+if (IS_APP) {
+  document.addEventListener("DOMContentLoaded", applyAppChrome);
+}
 
 function loadState() {
   try { const t = localStorage.getItem(STORAGE_KEY); if (t) tree = JSON.parse(t); } catch(e){}
@@ -93,6 +122,57 @@ function saveState() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(tree));
   localStorage.setItem(ASSIGN_KEY, JSON.stringify(assignments));
 }
+
+function collectFolderNames() {
+  const names = new Set();
+  function walk(n, p) {
+    (n.children || []).forEach(function(c) {
+      const path = p ? (p + "/" + c.name) : c.name;
+      if (path) names.add(path);
+      walk(c, path);
+    });
+  }
+  try { if (tree) walk(tree, ""); } catch(e){}
+  try {
+    (all || []).forEach(function(it) {
+      const f = (assignments && assignments[it.id]) || it.folder || "未分類";
+      if (f) names.add(f);
+    });
+  } catch(e){}
+  return Array.from(names).filter(Boolean).sort();
+}
+
+window.TweetArchive = {
+  getFolders: function() {
+    return JSON.stringify({
+      folders: collectFolderNames(),
+      current: currentPath || "",
+      count: (all || []).length
+    });
+  },
+  setFolder: function(path) {
+    currentPath = path || "";
+    try { renderMenu(); } catch(e){}
+    try { render(); } catch(e){}
+    return window.TweetArchive.getFolders();
+  },
+  reload: function() {
+    return load(true);
+  },
+  /** APK からフォルダ削除 */
+  deleteFolder: async function(path) {
+    if (!path) return JSON.stringify({ ok: false, error: "path empty" });
+    selectedFolders.clear();
+    selectedTweets.clear();
+    selectedFolders.add(path);
+    await deleteSelected();
+    return window.TweetArchive.getFolders();
+  },
+  deleteSelected: async function() {
+    await deleteSelected();
+    return window.TweetArchive.getFolders();
+  }
+};
 
 // フォルダ構成を Worker / ローカルAPI に送る（他端末・APKと共有）
 async function syncStateToServer() {
@@ -144,9 +224,16 @@ function toggleFolderSel(path, ev) {
 
 async function deleteSelected() {
   const ids = [...selectedTweets];
-  const folders = [...selectedFolders].filter(p => p);
+  let folders = [...selectedFolders].filter(p => p);
+  // APK: チェックなしでフォルダ表示中に「削除」→ 現在フォルダを削除候補に
+  if (!ids.length && !folders.length && IS_APP && currentPath) {
+    if (!confirm("フォルダ「" + currentPath + "」を削除しますか？\n（中のツイートも消えます）")) return;
+    folders = [currentPath];
+  }
   if (!ids.length && !folders.length) {
-    alert("削除するツイートまたはフォルダを選択してください。\n（チェックを付けます）");
+    alert(IS_APP
+      ? "削除するツイートにチェックを付けるか、フォルダを開いて「削除」を押してください。"
+      : "削除するツイートまたはフォルダを選択してください。\n（チェックを付けます）");
     return;
   }
   let msg = "";
@@ -222,53 +309,69 @@ function hasChildren(node) {
   return !!(node && node.children && node.children.length > 0);
 }
 
-async function load() {
+function stateHash(st) {
+  try {
+    const n = (st.bookmarks || all || []).length;
+    const ids = (st.bookmarks || all || []).map(b => b.id).slice(0, 50).join(",");
+    const folders = collectFolderNames().join("|");
+    return n + ":" + ids + ":" + folders + ":" + (currentPath || "");
+  } catch (e) { return String(Date.now()); }
+}
+
+async function applyServerState(st) {
+  if (st.bookmarks) all = st.bookmarks;
+  if (st.assignments) assignments = Object.assign({}, st.assignments || {});
+  (all || []).forEach(it => {
+    if (it.id && it.folder) assignments[it.id] = it.folder;
+  });
+  const names = new Set();
+  (all || []).forEach(it => names.add(it.folder || "未分類"));
+  Object.values(assignments || {}).forEach(f => names.add(f || "未分類"));
+  const ensureInto = (root, parts) => {
+    let node = root;
+    parts.forEach(p => {
+      if (!node.children) node.children = [];
+      let ch = node.children.find(x => x.name === p);
+      if (!ch) { ch = { name: p, open: true, children: [] }; node.children.push(ch); }
+      node = ch;
+    });
+  };
+  if (st.tree && st.tree.children) {
+    tree = st.tree;
+  } else if (!tree || !tree.children) {
+    tree = { name: "root", open: true, children: [] };
+  }
+  [...names].filter(Boolean).forEach(n => {
+    ensureInto(tree, String(n).split("/").filter(Boolean));
+  });
+  tree.open = true;
+  saveState();
+  renderMenu();
+  render();
+}
+
+async function load(force) {
   // ローカルAPI or Worker の /api/state を優先（urls.txt と同期した最新）
   try {
     if (canFetchNow()) {
-      const r = await fetch(apiUrl("/api/state") + "?" + Date.now());
+      const r = await fetch(apiUrl("/api/state") + "?" + Date.now(), { cache: "no-store" });
       if (r.ok) {
         const st = await r.json();
-        if (st.bookmarks) all = st.bookmarks;
-        if (st.assignments) assignments = Object.assign({}, st.assignments || {});
-        // bookmarks の folder も assignments に反映
-        (all || []).forEach(it => {
-          if (it.id && it.folder) assignments[it.id] = it.folder;
-        });
-        // サーバ tree と bookmarks の folder をマージ（欠け防止）
-        const names = new Set();
-        (all || []).forEach(it => names.add(it.folder || "未分類"));
-        Object.values(assignments || {}).forEach(f => names.add(f || "未分類"));
-        const ensureInto = (root, parts) => {
-          let node = root;
-          parts.forEach(p => {
-            if (!node.children) node.children = [];
-            let ch = node.children.find(x => x.name === p);
-            if (!ch) { ch = { name: p, open: true, children: [] }; node.children.push(ch); }
-            node = ch;
-          });
-        };
-        if (st.tree && st.tree.children) {
-          tree = st.tree;
-        } else {
-          tree = { name: "root", open: true, children: [] };
+        const h = stateHash(st);
+        if (!force && h === _lastStateHash) {
+          return false;
         }
-        [...names].filter(Boolean).forEach(n => {
-          ensureInto(tree, String(n).split("/").filter(Boolean));
-        });
-        tree.open = true;
-        saveState();
-        renderMenu();
-        render();
-        return;
+        _lastStateHash = h;
+        await applyServerState(st);
+        startStatePoll();
+        return true;
       }
     }
   } catch (e) { console.warn("API state failed", e); }
 
-  const r = await fetch("data/bookmarks.json?" + Date.now());
+  const r = await fetch("data/bookmarks.json?" + Date.now(), { cache: "no-store" });
   all = await r.json();
   loadState();
-  // 静的JSONからも assignments を補完
   (all || []).forEach(it => {
     if (it.id && !(it.id in assignments)) assignments[it.id] = it.folder || "未分類";
   });
@@ -284,8 +387,31 @@ async function load() {
     });
     saveState();
   }
+  _lastStateHash = stateHash({});
   renderMenu();
   render();
+  startStatePoll();
+  return true;
+}
+
+/** 他端末の追加・削除を数秒で反映（遠距離でも Worker KV 経由で高速） */
+function startStatePoll() {
+  if (_pollTimer) return;
+  if (!canFetchNow()) return;
+  const interval = IS_APP ? 2500 : 4000;
+  _pollTimer = setInterval(async () => {
+    try {
+      if (!canFetchNow()) return;
+      const r = await fetch(apiUrl("/api/state") + "?" + Date.now(), { cache: "no-store" });
+      if (!r.ok) return;
+      const st = await r.json();
+      const h = stateHash(st);
+      if (h !== _lastStateHash) {
+        _lastStateHash = h;
+        await applyServerState(st);
+      }
+    } catch (e) {}
+  }, interval);
 }
 
 function renderMenu() {
@@ -513,13 +639,15 @@ function render() {
   content.innerHTML = items.map(it => {
     let media = "";
     (it.media || []).forEach(m => {
-      let src = m.url || m.path || "";
-      if (!src) return;
-      // Pages/APK ではローカル相対 path は使えない
-      if (!src.startsWith("http") && !isLocalApi()) return;
-      if (!src.startsWith("http") && isLocalApi()) {
-        /* local media/ok */
-      }
+      let src = "";
+      const u = m.url || "";
+      const p = m.path || "";
+      // リモートは http を優先。ローカルは相対 path も可
+      if (u.startsWith("http")) src = u;
+      else if (p.startsWith("http")) src = p;
+      else if (isLocalApi() && p) src = p;
+      else if (isLocalApi() && u) src = u;
+      else return;
       if (m.type === "video") media += `<video src="${src}" controls preload="metadata" playsinline></video>`;
       else media += `<img src="${src}" loading="lazy" alt="" referrerpolicy="no-referrer">`;
     });
@@ -609,11 +737,23 @@ async function addTweet() {
         return;
       }
       const item = data.item;
+      // media に CDN URL が無ければ path が http なら url にコピー
+      if (item.media && item.media.length) {
+        item.media = item.media.map(m => {
+          const p = m.path || "";
+          const u = m.url || "";
+          if (!u && p.startsWith("http")) return Object.assign({}, m, {url: p});
+          if (!p && u.startsWith("http")) return Object.assign({}, m, {path: u});
+          return m;
+        });
+      }
       all = all.filter(x => x.id !== item.id);
       all.push(item);
       assignments[item.id] = folder;
       saveState();
       render();
+      // Worker/他端末へ即共有（更新ボタン無しでも画像が出るように）
+      try { await syncStateToServer(); } catch (e) {}
       alert("追加・取得完了");
       return;
     } catch (e) {

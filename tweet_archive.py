@@ -128,44 +128,89 @@ def download_file(url: str, dest: Path):
         return False
 
 def fetch_and_save_media(url: str, tid: str):
-    """syndication で本文取得 + メディアを media/ に保存"""
+    """syndication で本文取得 + メディアを media/ に保存。
+    動画は video_info.variants から mp4 を取る（サムネ JPG を動画扱いしない）。
+    """
     api = f"https://cdn.syndication.twimg.com/tweet-result?id={tid}&lang=ja&token=x"
     text = ""
     media_local = []
     try:
         req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with urllib.request.urlopen(req, timeout=20) as r:
             data = json.loads(r.read().decode())
         if data.get("__typename") == "TweetTombstone":
             print(f"  削除済み or 非公開 {tid}", flush=True)
             return "", []
         text = data.get("text") or ""
         medias = data.get("mediaDetails") or data.get("photos") or []
+        if not medias and isinstance(data.get("entities"), dict):
+            medias = data["entities"].get("media") or []
+        if not medias and isinstance(data.get("extended_entities"), dict):
+            medias = data["extended_entities"].get("media") or []
 
         MEDIA.mkdir(parents=True, exist_ok=True)
         for idx, m in enumerate(medias):
             if not isinstance(m, dict):
                 continue
-            murl = m.get("media_url_https") or m.get("url") or ""
-            if not murl or "pbs.twimg.com" not in murl:
+            mtype = (m.get("type") or "photo").lower()
+            thumb = m.get("media_url_https") or m.get("media_url") or m.get("url") or ""
+
+            # ---- 動画 / GIF ----
+            if mtype in ("video", "animated_gif"):
+                vurl = ""
+                variants = (m.get("video_info") or {}).get("variants") or []
+                mp4s = [
+                    v for v in variants
+                    if isinstance(v, dict)
+                    and v.get("content_type") == "video/mp4"
+                    and v.get("url")
+                ]
+                if mp4s:
+                    mp4s.sort(key=lambda x: x.get("bitrate") or 0, reverse=True)
+                    vurl = mp4s[0]["url"]
+                if not vurl:
+                    # variants が無いときのフォールバック
+                    for v in variants:
+                        if isinstance(v, dict) and v.get("url") and ".mp4" in str(v.get("url")):
+                            vurl = v["url"]
+                            break
+                if not vurl and thumb and ".mp4" in thumb:
+                    vurl = thumb
+                if not vurl:
+                    print(f"  動画URLなし {tid} idx={idx}", flush=True)
+                    # サムネだけでも残す
+                    if thumb and "twimg.com" in thumb:
+                        if "pbs.twimg.com" in thumb and "name=" not in thumb:
+                            thumb = thumb + "?name=large"
+                        media_local.append({"type": "image", "path": thumb, "url": thumb})
+                    continue
+                fname = f"{tid}_{idx}.mp4"
+                dest = MEDIA / fname
+                local_path = f"media/{fname}"
+                if download_file(vurl, dest):
+                    media_local.append({"type": "video", "path": local_path, "url": vurl})
+                else:
+                    # ローカル保存失敗でも CDN の mp4 を返す（Pages/APK 表示用）
+                    media_local.append({"type": "video", "path": vurl, "url": vurl})
                 continue
-            if "?format=" not in murl and "name=" not in murl:
+
+            # ---- 画像 ----
+            murl = thumb
+            if not murl or "twimg.com" not in murl:
+                continue
+            if "pbs.twimg.com" in murl and "name=" not in murl and "format=" not in murl:
                 murl = murl + "?name=large"
             ext = ".jpg"
-            mtype = m.get("type") or "photo"
-            if mtype == "video" or murl.endswith(".mp4"):
-                ext = ".mp4"
-            elif murl.endswith(".png"):
+            if murl.endswith(".png") or "format=png" in murl:
                 ext = ".png"
-            elif murl.endswith(".gif"):
+            elif murl.endswith(".gif") or "format=gif" in murl:
                 ext = ".gif"
             fname = f"{tid}_{idx}{ext}"
             dest = MEDIA / fname
             if download_file(murl, dest):
-                media_local.append({
-                    "type": "video" if ext == ".mp4" else "image",
-                    "path": f"media/{fname}",
-                })
+                media_local.append({"type": "image", "path": f"media/{fname}", "url": murl})
+            else:
+                media_local.append({"type": "image", "path": murl, "url": murl})
     except Exception as e:
         print(f"  取得失敗 {tid}: {e}", flush=True)
     return text, media_local
@@ -187,7 +232,7 @@ body{font-family:"MS UI Gothic","Segoe UI",Tahoma,sans-serif;background:#f0f0f0;
 .container{display:flex;min-height:calc(100vh - 33px)}
 .sidebar{width:240px;min-width:240px;background:#fff;border-right:1px solid #ccc;overflow:auto;position:sticky;top:33px;height:calc(100vh - 33px);padding:4px 0}
 .sidebar .node{user-select:none}
-.sidebar .row{display:flex;align-items:center;gap:2px;padding:3px 4px 3px 2px;cursor:pointer;white-space:nowrap}
+.sidebar .row{display:flex;align-items:center;gap:4px;padding:3px 6px 3px 4px;cursor:pointer;white-space:nowrap}
 .sidebar .row:hover{background:#e5f3ff}
 .sidebar .row.active{background:#cce8ff}
 .sidebar .row.drag-over{background:#b8e0ff;outline:1px dashed #39f}
@@ -201,13 +246,13 @@ body{font-family:"MS UI Gothic","Segoe UI",Tahoma,sans-serif;background:#f0f0f0;
 .sidebar .add-btn:hover{background:#e5f3ff;border-color:#66a}
 .main{flex:1;padding:8px 10px;overflow:auto}
 .timeline{max-width:480px}
-.tweet{background:#fff;margin:0 0 8px 0;padding:8px;border:1px solid #ccc;border-radius:3px;cursor:grab;position:relative}
+.tweet{background:#fff;margin:0 0 8px 0;padding:8px 8px 8px 28px;border:1px solid #ccc;border-radius:3px;cursor:grab;position:relative}
 .tweet:active{cursor:grabbing}
 .tweet.dragging{opacity:0.45}
 .tweet.selected{outline:2px solid #39f;background:#eef6ff}
-.tweet .sel{position:absolute;top:6px;left:6px;width:18px;height:18px;z-index:2}
+.tweet .sel{position:absolute;top:8px;left:6px;width:16px;height:16px;z-index:2;margin:0;cursor:pointer}
 .sidebar .row.selected{background:#ffd8d8}
-.sidebar .row .fsel{margin-right:2px;flex-shrink:0}
+.sidebar .row .fsel{margin:0 2px 0 0;flex-shrink:0;width:14px;height:14px;cursor:pointer}
 .toolbar .hint{font-size:11px;color:#666;margin-left:6px}
 .tweet .text{white-space:pre-wrap;line-height:1.4;font-size:13px;border:1px solid #ddd;padding:6px 8px;background:#fafafa;border-radius:2px;margin-bottom:6px}
 .tweet .media{display:flex;flex-wrap:wrap;gap:4px}
@@ -225,15 +270,21 @@ body{font-family:"MS UI Gothic","Segoe UI",Tahoma,sans-serif;background:#f0f0f0;
   .main{padding:6px}
   .timeline{max-width:100%}
 }
+body.app-mode .sidebar{display:none!important}
+body.app-mode .container{display:block}
+body.app-mode .main{padding:8px 10px;max-width:100%}
+body.app-mode .timeline{max-width:100%}
+body.app-mode .pathbar{font-size:13px;font-weight:600;padding:4px 0 8px}
+body.app-mode .toolbar .title{display:none}
 </style>
 </head>
 <body>
 <div class="toolbar">
   <button onclick="location.reload()">↻ 更新</button>
   <button onclick="addTweet()">＋ ツイート追加</button>
-  <button onclick="addFolder(currentPath)">＋ フォルダ</button>
-  <button onclick="deleteSelected()" style="color:#a00">選択を削除</button>
-  <button onclick="exportStructure()" title="urls.txt形式で表示">構造を表示</button>
+  <button id="btnAddFolder" onclick="addFolder(currentPath)">＋ フォルダ</button>
+  <button id="btnDelete" onclick="deleteSelected()" style="color:#a00">選択を削除</button>
+  <button id="btnStructure" onclick="exportStructure()" title="urls.txt形式で表示">構造を表示</button>
   <span class="title">Tweet Archive</span>
 </div>
 <div class="container">
@@ -257,6 +308,29 @@ let assignments = {};
 let currentPath = "";
 let dragType = null;
 let dragId = null;
+let _pollTimer = null;
+let _lastStateHash = "";
+
+const IS_APP = (function(){
+  try {
+    if (new URLSearchParams(location.search).get("app") === "1") return true;
+  } catch(e){}
+  return false;
+})();
+function applyAppChrome() {
+  if (!IS_APP) return;
+  if (document.body) document.body.classList.add("app-mode");
+  const btnAddFolder = document.getElementById("btnAddFolder");
+  const btnStructure = document.getElementById("btnStructure");
+  const btnDelete = document.getElementById("btnDelete");
+  if (btnAddFolder) btnAddFolder.style.display = "none";
+  if (btnStructure) btnStructure.style.display = "none";
+  if (btnDelete) btnDelete.textContent = "削除";
+}
+if (IS_APP && document.body) applyAppChrome();
+if (IS_APP) {
+  document.addEventListener("DOMContentLoaded", applyAppChrome);
+}
 
 function loadState() {
   try { const t = localStorage.getItem(STORAGE_KEY); if (t) tree = JSON.parse(t); } catch(e){}
@@ -266,6 +340,57 @@ function saveState() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(tree));
   localStorage.setItem(ASSIGN_KEY, JSON.stringify(assignments));
 }
+
+function collectFolderNames() {
+  const names = new Set();
+  function walk(n, p) {
+    (n.children || []).forEach(function(c) {
+      const path = p ? (p + "/" + c.name) : c.name;
+      if (path) names.add(path);
+      walk(c, path);
+    });
+  }
+  try { if (tree) walk(tree, ""); } catch(e){}
+  try {
+    (all || []).forEach(function(it) {
+      const f = (assignments && assignments[it.id]) || it.folder || "未分類";
+      if (f) names.add(f);
+    });
+  } catch(e){}
+  return Array.from(names).filter(Boolean).sort();
+}
+
+window.TweetArchive = {
+  getFolders: function() {
+    return JSON.stringify({
+      folders: collectFolderNames(),
+      current: currentPath || "",
+      count: (all || []).length
+    });
+  },
+  setFolder: function(path) {
+    currentPath = path || "";
+    try { renderMenu(); } catch(e){}
+    try { render(); } catch(e){}
+    return window.TweetArchive.getFolders();
+  },
+  reload: function() {
+    return load(true);
+  },
+  /** APK からフォルダ削除 */
+  deleteFolder: async function(path) {
+    if (!path) return JSON.stringify({ ok: false, error: "path empty" });
+    selectedFolders.clear();
+    selectedTweets.clear();
+    selectedFolders.add(path);
+    await deleteSelected();
+    return window.TweetArchive.getFolders();
+  },
+  deleteSelected: async function() {
+    await deleteSelected();
+    return window.TweetArchive.getFolders();
+  }
+};
 
 // フォルダ構成を Worker / ローカルAPI に送る（他端末・APKと共有）
 async function syncStateToServer() {
@@ -317,9 +442,16 @@ function toggleFolderSel(path, ev) {
 
 async function deleteSelected() {
   const ids = [...selectedTweets];
-  const folders = [...selectedFolders].filter(p => p);
+  let folders = [...selectedFolders].filter(p => p);
+  // APK: チェックなしでフォルダ表示中に「削除」→ 現在フォルダを削除候補に
+  if (!ids.length && !folders.length && IS_APP && currentPath) {
+    if (!confirm("フォルダ「" + currentPath + "」を削除しますか？\n（中のツイートも消えます）")) return;
+    folders = [currentPath];
+  }
   if (!ids.length && !folders.length) {
-    alert("削除するツイートまたはフォルダを選択してください。\n（チェックを付けます）");
+    alert(IS_APP
+      ? "削除するツイートにチェックを付けるか、フォルダを開いて「削除」を押してください。"
+      : "削除するツイートまたはフォルダを選択してください。\n（チェックを付けます）");
     return;
   }
   let msg = "";
@@ -395,53 +527,69 @@ function hasChildren(node) {
   return !!(node && node.children && node.children.length > 0);
 }
 
-async function load() {
+function stateHash(st) {
+  try {
+    const n = (st.bookmarks || all || []).length;
+    const ids = (st.bookmarks || all || []).map(b => b.id).slice(0, 50).join(",");
+    const folders = collectFolderNames().join("|");
+    return n + ":" + ids + ":" + folders + ":" + (currentPath || "");
+  } catch (e) { return String(Date.now()); }
+}
+
+async function applyServerState(st) {
+  if (st.bookmarks) all = st.bookmarks;
+  if (st.assignments) assignments = Object.assign({}, st.assignments || {});
+  (all || []).forEach(it => {
+    if (it.id && it.folder) assignments[it.id] = it.folder;
+  });
+  const names = new Set();
+  (all || []).forEach(it => names.add(it.folder || "未分類"));
+  Object.values(assignments || {}).forEach(f => names.add(f || "未分類"));
+  const ensureInto = (root, parts) => {
+    let node = root;
+    parts.forEach(p => {
+      if (!node.children) node.children = [];
+      let ch = node.children.find(x => x.name === p);
+      if (!ch) { ch = { name: p, open: true, children: [] }; node.children.push(ch); }
+      node = ch;
+    });
+  };
+  if (st.tree && st.tree.children) {
+    tree = st.tree;
+  } else if (!tree || !tree.children) {
+    tree = { name: "root", open: true, children: [] };
+  }
+  [...names].filter(Boolean).forEach(n => {
+    ensureInto(tree, String(n).split("/").filter(Boolean));
+  });
+  tree.open = true;
+  saveState();
+  renderMenu();
+  render();
+}
+
+async function load(force) {
   // ローカルAPI or Worker の /api/state を優先（urls.txt と同期した最新）
   try {
     if (canFetchNow()) {
-      const r = await fetch(apiUrl("/api/state") + "?" + Date.now());
+      const r = await fetch(apiUrl("/api/state") + "?" + Date.now(), { cache: "no-store" });
       if (r.ok) {
         const st = await r.json();
-        if (st.bookmarks) all = st.bookmarks;
-        if (st.assignments) assignments = Object.assign({}, st.assignments || {});
-        // bookmarks の folder も assignments に反映
-        (all || []).forEach(it => {
-          if (it.id && it.folder) assignments[it.id] = it.folder;
-        });
-        // サーバ tree と bookmarks の folder をマージ（欠け防止）
-        const names = new Set();
-        (all || []).forEach(it => names.add(it.folder || "未分類"));
-        Object.values(assignments || {}).forEach(f => names.add(f || "未分類"));
-        const ensureInto = (root, parts) => {
-          let node = root;
-          parts.forEach(p => {
-            if (!node.children) node.children = [];
-            let ch = node.children.find(x => x.name === p);
-            if (!ch) { ch = { name: p, open: true, children: [] }; node.children.push(ch); }
-            node = ch;
-          });
-        };
-        if (st.tree && st.tree.children) {
-          tree = st.tree;
-        } else {
-          tree = { name: "root", open: true, children: [] };
+        const h = stateHash(st);
+        if (!force && h === _lastStateHash) {
+          return false;
         }
-        [...names].filter(Boolean).forEach(n => {
-          ensureInto(tree, String(n).split("/").filter(Boolean));
-        });
-        tree.open = true;
-        saveState();
-        renderMenu();
-        render();
-        return;
+        _lastStateHash = h;
+        await applyServerState(st);
+        startStatePoll();
+        return true;
       }
     }
   } catch (e) { console.warn("API state failed", e); }
 
-  const r = await fetch("data/bookmarks.json?" + Date.now());
+  const r = await fetch("data/bookmarks.json?" + Date.now(), { cache: "no-store" });
   all = await r.json();
   loadState();
-  // 静的JSONからも assignments を補完
   (all || []).forEach(it => {
     if (it.id && !(it.id in assignments)) assignments[it.id] = it.folder || "未分類";
   });
@@ -457,8 +605,31 @@ async function load() {
     });
     saveState();
   }
+  _lastStateHash = stateHash({});
   renderMenu();
   render();
+  startStatePoll();
+  return true;
+}
+
+/** 他端末の追加・削除を数秒で反映（遠距離でも Worker KV 経由で高速） */
+function startStatePoll() {
+  if (_pollTimer) return;
+  if (!canFetchNow()) return;
+  const interval = IS_APP ? 2500 : 4000;
+  _pollTimer = setInterval(async () => {
+    try {
+      if (!canFetchNow()) return;
+      const r = await fetch(apiUrl("/api/state") + "?" + Date.now(), { cache: "no-store" });
+      if (!r.ok) return;
+      const st = await r.json();
+      const h = stateHash(st);
+      if (h !== _lastStateHash) {
+        _lastStateHash = h;
+        await applyServerState(st);
+      }
+    } catch (e) {}
+  }, interval);
 }
 
 function renderMenu() {
@@ -686,13 +857,15 @@ function render() {
   content.innerHTML = items.map(it => {
     let media = "";
     (it.media || []).forEach(m => {
-      let src = m.url || m.path || "";
-      if (!src) return;
-      // Pages/APK ではローカル相対 path は使えない
-      if (!src.startsWith("http") && !isLocalApi()) return;
-      if (!src.startsWith("http") && isLocalApi()) {
-        /* local media/ok */
-      }
+      let src = "";
+      const u = m.url || "";
+      const p = m.path || "";
+      // リモートは http を優先。ローカルは相対 path も可
+      if (u.startsWith("http")) src = u;
+      else if (p.startsWith("http")) src = p;
+      else if (isLocalApi() && p) src = p;
+      else if (isLocalApi() && u) src = u;
+      else return;
       if (m.type === "video") media += `<video src="${src}" controls preload="metadata" playsinline></video>`;
       else media += `<img src="${src}" loading="lazy" alt="" referrerpolicy="no-referrer">`;
     });
@@ -782,11 +955,23 @@ async function addTweet() {
         return;
       }
       const item = data.item;
+      // media に CDN URL が無ければ path が http なら url にコピー
+      if (item.media && item.media.length) {
+        item.media = item.media.map(m => {
+          const p = m.path || "";
+          const u = m.url || "";
+          if (!u && p.startsWith("http")) return Object.assign({}, m, {url: p});
+          if (!p && u.startsWith("http")) return Object.assign({}, m, {path: u});
+          return m;
+        });
+      }
       all = all.filter(x => x.id !== item.id);
       all.push(item);
       assignments[item.id] = folder;
       saveState();
       render();
+      // Worker/他端末へ即共有（更新ボタン無しでも画像が出るように）
+      try { await syncStateToServer(); } catch (e) {}
       alert("追加・取得完了");
       return;
     } catch (e) {
@@ -1121,27 +1306,41 @@ class ArchiveHandler(SimpleHTTPRequestHandler):
             ids = set(str(x) for x in (data.get("ids") or []) if x)
             folders = [str(x) for x in (data.get("folders") or []) if x]
             folders = sorted(folders, key=len, reverse=True)
-            folders_cat, items = load_catalog()
-            if ids:
-                items = [it for it in items if it.get("id") not in ids]
-            for fp in folders:
-                items = [it for it in items if not (
-                    (it.get("folder") or "") == fp or (it.get("folder") or "").startswith(fp + "/")
-                )]
-            # フォルダ一覧再構築
-            folders_cat = sorted({it.get("folder") or DEFAULT_FOLDER for it in items})
-            write_urls_txt(items)
-            write_catalog(folders_cat, items)
-            bookmarks = load_bookmarks()
-            if ids:
-                bookmarks = [b for b in bookmarks if b.get("id") not in ids]
-            for fp in folders:
-                bookmarks = [b for b in bookmarks if not (
-                    (b.get("folder") or "") == fp or (b.get("folder") or "").startswith(fp + "/")
-                )]
-            save_bookmarks(bookmarks)
-            print(f"[api/delete] ids={len(ids)} folders={folders}", flush=True)
-            return self._json(200, {"ok": True})
+
+            def _delete_work(ids_set=ids, folder_list=folders):
+                try:
+                    folders_cat, items = load_catalog()
+                    if ids_set:
+                        items = [it for it in items if it.get("id") not in ids_set]
+                    for fp in folder_list:
+                        items = [it for it in items if not (
+                            (it.get("folder") or "") == fp or (it.get("folder") or "").startswith(fp + "/")
+                        )]
+                    folders_cat = sorted({it.get("folder") or DEFAULT_FOLDER for it in items})
+                    write_urls_txt(items)
+                    write_catalog(folders_cat, items)
+                    bookmarks = load_bookmarks()
+                    if ids_set:
+                        bookmarks = [b for b in bookmarks if b.get("id") not in ids_set]
+                    for fp in folder_list:
+                        bookmarks = [b for b in bookmarks if not (
+                            (b.get("folder") or "") == fp or (b.get("folder") or "").startswith(fp + "/")
+                        )]
+                    save_bookmarks(bookmarks)
+                    print(f"[api/delete] ids={len(ids_set)} folders={folder_list}", flush=True)
+                    # Pages/APK 側にも反映
+                    api = get_api_base()
+                    if api:
+                        try:
+                            quick_push_cdn_to_worker(api, items)
+                            print("[api/delete] Worker へ反映完了", flush=True)
+                        except Exception as e:
+                            print(f"[api/delete] Worker 反映失敗: {e}", flush=True)
+                except Exception as e:
+                    print(f"[api/delete] background error: {e}", flush=True)
+
+            threading.Thread(target=_delete_work, daemon=True).start()
+            return self._json(200, {"ok": True, "async": True})
 
         if parsed.path == "/api/add":
             url = (data.get("url") or "").strip()
@@ -1152,6 +1351,17 @@ class ArchiveHandler(SimpleHTTPRequestHandler):
             item, err = add_and_fetch_one(url, folder)
             if err:
                 return self._json(400, {"ok": False, "error": err})
+            # Worker へ即反映（APK/Pages で更新なしに画像が出るように）
+            def _push():
+                api = get_api_base()
+                if not api:
+                    return
+                try:
+                    quick_push_cdn_to_worker(api)
+                    print("[api/add] Worker へ反映完了", flush=True)
+                except Exception as e:
+                    print(f"[api/add] Worker 反映失敗: {e}", flush=True)
+            threading.Thread(target=_push, daemon=True).start()
             return self._json(200, {"ok": True, "item": item})
 
         if parsed.path == "/api/move":
@@ -1259,6 +1469,73 @@ def register_pc_with_worker(public_url: str):
         print(f"PC 登録失敗: {e}", flush=True)
         return False
 
+
+def media_needs_repair(media_list) -> bool:
+    """動画なのに mp4 URL が無い／サムネだけのものを修復対象にする"""
+    if not media_list:
+        return False
+    for m in media_list:
+        if not isinstance(m, dict):
+            continue
+        t = (m.get("type") or "").lower()
+        u = (m.get("url") or m.get("path") or "")
+        if t == "video":
+            # video なのに mp4 / video.twimg が無い
+            if ".mp4" not in u and "video.twimg.com" not in u:
+                return True
+            if u.startswith("media/") and not (ARCHIVE / u).exists():
+                return True
+        # 拡張子 mp4 なのに type image なども直す
+        if t != "video" and (".mp4" in u or "video.twimg.com" in u):
+            return True
+    return False
+
+
+def repair_broken_media(push_worker: bool = True) -> int:
+    """bookmarks 内の壊れた動画を syndication から取り直す"""
+    bookmarks = load_bookmarks()
+    if not bookmarks:
+        return 0
+    fixed = 0
+    for b in bookmarks:
+        tid = b.get("id") or extract_id(b.get("url") or "") or ""
+        if not tid:
+            continue
+        media = b.get("media") or []
+        need = media_needs_repair(media)
+        # media が空で本文だけ、というケースは触らない（画像無しツイート）
+        if not need:
+            # 既存で type=video が無くても、再取得で video が取れるかは
+            # 全件やると重いので need のみ
+            continue
+        print(f"[repair] 動画再取得 {tid}", flush=True)
+        _text, new_media = fetch_and_save_media(b.get("url") or "", tid)
+        if not new_media:
+            # CDN だけでも試す
+            cdn, t2 = fetch_cdn_media(tid)
+            if cdn:
+                new_media = cdn
+            if t2 and not (b.get("text") or "").strip():
+                b["text"] = t2
+        if new_media:
+            b["media"] = new_media
+            if _text and not (b.get("text") or "").strip():
+                b["text"] = _text
+            fixed += 1
+    if fixed:
+        save_bookmarks(bookmarks)
+        print(f"[repair] {fixed} 件のメディアを修復", flush=True)
+        if push_worker:
+            api = get_api_base()
+            if api:
+                try:
+                    quick_push_cdn_to_worker(api, bookmarks)
+                    print("[repair] Worker へ反映完了", flush=True)
+                except Exception as e:
+                    print(f"[repair] Worker 反映失敗: {e}", flush=True)
+    return fixed
+
+
 def start_local_server(port=8080):
     ARCHIVE.mkdir(parents=True, exist_ok=True)
     (ARCHIVE / "data").mkdir(parents=True, exist_ok=True)
@@ -1290,6 +1567,14 @@ def start_local_server(port=8080):
                 print(f"bookmarks を urls.txt から同期: {len(merged)} 件", flush=True)
     except Exception as e:
         print(f"bookmarks 同期スキップ: {e}", flush=True)
+    # 壊れている動画を再取得
+    try:
+        n = repair_broken_media(push_worker=True)
+        if n:
+            print(f"起動時: 動画 {n} 件を再取得", flush=True)
+    except Exception as e:
+        print(f"動画修復スキップ: {e}", flush=True)
+
     try:
         server = ThreadingHTTPServer(("127.0.0.1", port), ArchiveHandler)
     except OSError as e:
@@ -1608,36 +1893,50 @@ def fetch_cdn_media(tid: str):
     api = f"https://cdn.syndication.twimg.com/tweet-result?id={tid}&lang=ja&token=x"
     try:
         req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with urllib.request.urlopen(req, timeout=20) as r:
             data = json.loads(r.read().decode())
         if data.get("__typename") == "TweetTombstone":
             return [], ""
         text = data.get("text") or ""
         medias = data.get("mediaDetails") or data.get("photos") or []
+        if not medias and isinstance(data.get("entities"), dict):
+            medias = data["entities"].get("media") or []
+        if not medias and isinstance(data.get("extended_entities"), dict):
+            medias = data["extended_entities"].get("media") or []
         out = []
         for m in medias:
             if not isinstance(m, dict):
                 continue
-            murl = m.get("media_url_https") or m.get("url") or ""
-            if not murl:
-                continue
-            # pbs / video twimg
-            if "twimg.com" not in murl and "video.twimg.com" not in murl:
-                continue
-            if "pbs.twimg.com" in murl and "name=" not in murl and "format=" not in murl:
-                murl = murl + "?name=large"
-            mtype = m.get("type") or "photo"
-            if mtype == "video" or murl.endswith(".mp4"):
-                # video は mp4 直リンク優先
-                vurl = murl
+            mtype = (m.get("type") or "photo").lower()
+            thumb = m.get("media_url_https") or m.get("media_url") or m.get("url") or ""
+            if mtype in ("video", "animated_gif"):
+                vurl = ""
                 variants = (m.get("video_info") or {}).get("variants") or []
-                mp4s = [v for v in variants if v.get("content_type") == "video/mp4" and v.get("url")]
+                mp4s = [
+                    v for v in variants
+                    if isinstance(v, dict)
+                    and v.get("content_type") == "video/mp4"
+                    and v.get("url")
+                ]
                 if mp4s:
                     mp4s.sort(key=lambda x: x.get("bitrate") or 0, reverse=True)
                     vurl = mp4s[0]["url"]
-                out.append({"type": "video", "path": vurl, "url": vurl})
-            else:
-                out.append({"type": "image", "path": murl, "url": murl})
+                if not vurl:
+                    for v in variants:
+                        if isinstance(v, dict) and v.get("url") and ".mp4" in str(v.get("url")):
+                            vurl = v["url"]
+                            break
+                if vurl:
+                    out.append({"type": "video", "path": vurl, "url": vurl})
+                elif thumb:
+                    out.append({"type": "image", "path": thumb, "url": thumb})
+                continue
+            murl = thumb
+            if not murl or "twimg.com" not in murl:
+                continue
+            if "pbs.twimg.com" in murl and "name=" not in murl and "format=" not in murl:
+                murl = murl + "?name=large"
+            out.append({"type": "image", "path": murl, "url": murl})
         return out, text
     except Exception as e:
         print(f"  CDN media 取得失敗 {tid}: {e}", flush=True)
@@ -1970,9 +2269,23 @@ class App(tk.Tk):
         write_urls_txt(self.items)
         write_catalog(self.folders, self.items)
         self.status.configure(text=f"保存済 {len(self.items)}件")
+        # Pages/APK へ反映（裏で）
+        self.push_to_worker_async()
 
     def save(self):
         self.auto_save()
+
+    def push_to_worker_async(self):
+        def work():
+            api = get_api_base()
+            if not api:
+                return
+            try:
+                quick_push_cdn_to_worker(api, list(self.items))
+                print("[GUI] Worker へ反映完了", flush=True)
+            except Exception as e:
+                print(f"[GUI] Worker 反映失敗: {e}", flush=True)
+        threading.Thread(target=work, daemon=True).start()
 
 
     def poll_worker_sync(self):
@@ -2048,7 +2361,7 @@ class App(tk.Tk):
             url = values[1]
             self.items = [it for it in self.items if it["url"] != url]
             self.refresh_list()
-            self.auto_save()
+            self.auto_save()  # Worker へも push_to_worker_async
 
     def auto_do_all(self):
         self.status.configure(text="自動実行中...")

@@ -1,37 +1,24 @@
 # urls.txt — 自動更新
 
-# folder: aaa
-https://x.com/pojicure/status/2133681790841987396
-
-# folder: bbb
-https://x.com/favo_official/status/2133828274270978211
-
-# folder: cccc
-https://x.com/Hayate_2151/status/2133759531092226151
-https://x.com/Somekindofgator/status/2133671101612052538
-
-# folder: ddd
-https://x.com/sukebeinu114514/status/2133413511313477977
-https://x.com/ninzin_88hon/status/2133583471713100283
-https://x.com/pokesp_special/status/2133834799584559248
-https://x.com/Kamara_hazard/status/2133808938940612774
-
-# folder: eee
-https://x.com/rzf97/status/2133130236686663981
-
-# folder: fff
-https://x.com/gsc_kahotan/status/2133760417625485485
-https://x.com/gsc_kahotan/status/2133760009133801521
-
-# folder: test
-https://x.com/tsukamotea/status/2133723278061850786
-https://x.com/kirimmitsu/status/2133763735105990875
-https://x.com/eternaltoysAKB/status/2133740439459246430
-https://x.com/bar_ikidomari/status/2133216876046246094
+# folder: ゲーム
+https://x.com/Lapismine_game/status/2124097993854816563
+https://x.com/denfaminicogame/status/2124081520663224533
+https://x.com/chiyuudou/status/2113919332845580431
+https://x.com/denfaminicogame/status/2111048832440324530
 
 # folder: 冬コミ
 https://x.com/whitecrossload/status/2125870173441946086
 https://x.com/Onimushi/status/2118641539769676250
+https://x.com/9_ronTOKYO/status/2133465121775407519
+https://x.com/SaunaTrip_JP/status/2133490322122662235
+https://x.com/arutana/status/2118619396235207137
+https://x.com/_CL4N/status/2118615241932365974
+https://x.com/riko0202/status/2118653653599060215
+https://x.com/hyura3/status/2118653514482331878
+
+# folder: 料理
+https://x.com/hamagohan_r/status/2111759896630985160
+https://x.com/watergold_one/status/2103712605412147512
 
 # folder: 東京店
 https://x.com/muni_gurume/status/1565278541595480064
@@ -41,3 +28,8 @@ https://x.com/muni_gurume/status/1043407216626126849
 https://x.com/muni_gurume/status/2009983544781840663
 https://x.com/shinamon_ikema/status/2114929685813686313
 https://x.com/muni_gurume/status/1030031309823827968
+https://x.com/muni_gurume/status/1300752008261976065
+https://x.com/harapecooh29/status/2133144541855375497
+https://x.com/muni_gurume/status/1818620229993611416
+https://x.com/muni_gurume/status/1658452646091694082
+https://x.com/cospergourmet/status/2133847293032018038
