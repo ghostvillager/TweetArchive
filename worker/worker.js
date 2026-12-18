@@ -60,20 +60,30 @@ export default {
       const data = await r.json();
       if (data.__typename === "TweetTombstone") return { text: "", media: [] };
       const text = data.text || "";
-      const medias = data.mediaDetails || data.photos || [];
+      let medias = data.mediaDetails || data.photos || [];
+      if (!medias.length && data.entities && data.entities.media) medias = data.entities.media;
+      if (!medias.length && data.extended_entities && data.extended_entities.media) medias = data.extended_entities.media;
       const media = [];
       for (const m of medias) {
         if (!m || typeof m !== "object") continue;
-        let murl = m.media_url_https || m.url || "";
-        if (!murl || !murl.includes("pbs.twimg.com")) continue;
-        if (!murl.includes("name=") && !murl.includes("format=")) murl += "?name=large";
-        const type = (m.type === "video" || murl.endsWith(".mp4")) ? "video" : "image";
-        media.push({ type, path: murl, url: murl });
+        let murl = m.media_url_https || m.media_url || m.url || "";
+        const mtype = m.type || "photo";
+        if (mtype === "video" || mtype === "animated_gif") {
+          let vurl = murl;
+          const variants = (m.video_info && m.video_info.variants) || [];
+          const mp4s = variants.filter(v => v.content_type === "video/mp4" && v.url);
+          mp4s.sort((a,b) => (b.bitrate || 0) - (a.bitrate || 0));
+          if (mp4s.length) vurl = mp4s[0].url;
+          if (vurl) media.push({ type: "video", path: vurl, url: vurl });
+          continue;
+        }
+        if (!murl || (!murl.includes("pbs.twimg.com") && !murl.includes("twimg.com"))) continue;
+        if (murl.includes("pbs.twimg.com") && !murl.includes("name=") && !murl.includes("format=")) murl += "?name=large";
+        media.push({ type: "image", path: murl, url: murl });
       }
       return { text, media };
     };
 
-    // PC ローカルAPIへ中継（トンネルURL）
     const proxyToPc = async (path, bodyObj) => {
       const base = (await kv.get("pc_api_base")) || "";
       if (!base) return null;
@@ -115,7 +125,6 @@ export default {
       }
 
       if (url.pathname === "/api/state" && request.method === "POST") {
-        // 可能なら PC へも伝えるが、基本は KV
         const body = await request.json();
         const st = await getState();
         if (body.tree) st.tree = body.tree;
@@ -127,10 +136,8 @@ export default {
 
       if (url.pathname === "/api/add" && request.method === "POST") {
         const body = await request.json();
-        // 1) PC がオンラインなら PC に書いて urls.txt 更新
         const proxied = await proxyToPc("/api/add", body);
         if (proxied && proxied.ok) {
-          // KV 側も合わせておく
           try {
             const st = await getState();
             const item = proxied.item;
@@ -144,7 +151,6 @@ export default {
           } catch (e) {}
           return json(proxied);
         }
-        // 2) PC オフライン → Worker だけで取得・KV保存
         const raw = (body.url || "").trim();
         const folder = (body.folder || "未分類").trim() || "未分類";
         const tid = extractId(raw);
@@ -174,7 +180,7 @@ export default {
           ok: true,
           item,
           via: "worker",
-          warning: "PCオフラインのため urls.txt には未反映。python 起動＋トンネル接続後に同期されます",
+          warning: "PCオフラインのため urls.txt には未反映",
         });
       }
 
@@ -207,7 +213,53 @@ export default {
         st.assignments = st.assignments || {};
         st.assignments[tid] = folder;
         await putState(st);
-        return json({ ok: true, via: "worker", warning: "PCオフラインのため urls.txt 未反映" });
+        return json({ ok: true, via: "worker" });
+      }
+
+      if (url.pathname === "/api/delete" && request.method === "POST") {
+        const body = await request.json();
+        const proxied = await proxyToPc("/api/delete", body);
+        if (proxied && proxied.ok) {
+          // still update KV for Pages
+        }
+        const ids = new Set((body.ids || []).map(String).filter(Boolean));
+        let folders = (body.folders || []).map(String).filter(Boolean);
+        folders.sort((a, b) => b.length - a.length);
+        const st = await getState();
+        st.bookmarks = (st.bookmarks || []).filter((b) => {
+          if (ids.has(String(b.id))) return false;
+          const f = b.folder || "";
+          for (const fp of folders) {
+            if (f === fp || f.startsWith(fp + "/")) return false;
+          }
+          return true;
+        });
+        st.assignments = st.assignments || {};
+        for (const id of ids) delete st.assignments[id];
+        for (const id of Object.keys(st.assignments)) {
+          const f = st.assignments[id] || "";
+          for (const fp of folders) {
+            if (f === fp || f.startsWith(fp + "/")) {
+              delete st.assignments[id];
+              break;
+            }
+          }
+        }
+        const removeFromTree = (node, parts) => {
+          if (!parts.length || !node.children) return;
+          if (parts.length === 1) {
+            node.children = node.children.filter((c) => c.name !== parts[0]);
+            return;
+          }
+          const ch = (node.children || []).find((c) => c.name === parts[0]);
+          if (ch) removeFromTree(ch, parts.slice(1));
+        };
+        if (!st.tree) st.tree = { name: "root", open: true, children: [] };
+        for (const fp of folders) {
+          removeFromTree(st.tree, fp.split("/").filter(Boolean));
+        }
+        await putState(st);
+        return json({ ok: true, deleted_ids: [...ids], deleted_folders: folders, via: (proxied && proxied.ok) ? "pc+worker" : "worker" });
       }
 
       if (url.pathname === "/api/sync" && request.method === "POST") {

@@ -201,9 +201,14 @@ body{font-family:"MS UI Gothic","Segoe UI",Tahoma,sans-serif;background:#f0f0f0;
 .sidebar .add-btn:hover{background:#e5f3ff;border-color:#66a}
 .main{flex:1;padding:8px 10px;overflow:auto}
 .timeline{max-width:480px}
-.tweet{background:#fff;margin:0 0 8px 0;padding:8px;border:1px solid #ccc;border-radius:3px;cursor:grab}
+.tweet{background:#fff;margin:0 0 8px 0;padding:8px;border:1px solid #ccc;border-radius:3px;cursor:grab;position:relative}
 .tweet:active{cursor:grabbing}
 .tweet.dragging{opacity:0.45}
+.tweet.selected{outline:2px solid #39f;background:#eef6ff}
+.tweet .sel{position:absolute;top:6px;left:6px;width:18px;height:18px;z-index:2}
+.sidebar .row.selected{background:#ffd8d8}
+.sidebar .row .fsel{margin-right:2px;flex-shrink:0}
+.toolbar .hint{font-size:11px;color:#666;margin-left:6px}
 .tweet .text{white-space:pre-wrap;line-height:1.4;font-size:13px;border:1px solid #ddd;padding:6px 8px;background:#fafafa;border-radius:2px;margin-bottom:6px}
 .tweet .media{display:flex;flex-wrap:wrap;gap:4px}
 .tweet .media img,.tweet .media video{max-width:100%;max-height:220px;border-radius:2px;border:1px solid #eee}
@@ -227,6 +232,7 @@ body{font-family:"MS UI Gothic","Segoe UI",Tahoma,sans-serif;background:#f0f0f0;
   <button onclick="location.reload()">↻ 更新</button>
   <button onclick="addTweet()">＋ ツイート追加</button>
   <button onclick="addFolder(currentPath)">＋ フォルダ</button>
+  <button onclick="deleteSelected()" style="color:#a00">選択を削除</button>
   <button onclick="exportStructure()" title="urls.txt形式で表示">構造を表示</button>
   <span class="title">Tweet Archive</span>
 </div>
@@ -261,6 +267,118 @@ function saveState() {
   localStorage.setItem(ASSIGN_KEY, JSON.stringify(assignments));
 }
 
+// フォルダ構成を Worker / ローカルAPI に送る（他端末・APKと共有）
+async function syncStateToServer() {
+  if (!canFetchNow()) return;
+  try {
+    const body = {
+      tree: tree,
+      assignments: assignments,
+      bookmarks: all.map(it => ({
+        id: it.id,
+        url: it.url,
+        folder: assignments[it.id] || it.folder || "未分類",
+        text: it.text || "",
+        media: it.media || [],
+      })),
+    };
+    const r = await fetch(apiUrl("/api/state"), {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.ok === false) {
+      console.warn("syncStateToServer failed", j);
+    }
+  } catch (e) {
+    console.warn("syncStateToServer error", e);
+  }
+}
+
+const selectedTweets = new Set();
+const selectedFolders = new Set();
+
+function toggleTweetSel(id, ev) {
+  if (ev) ev.stopPropagation();
+  if (selectedTweets.has(id)) selectedTweets.delete(id);
+  else selectedTweets.add(id);
+  const el = document.querySelector('.tweet[data-id="'+id+'"]');
+  if (el) el.classList.toggle('selected', selectedTweets.has(id));
+}
+
+function toggleFolderSel(path, ev) {
+  if (ev) { ev.preventDefault(); ev.stopPropagation(); }
+  if (!path) return;
+  if (selectedFolders.has(path)) selectedFolders.delete(path);
+  else selectedFolders.add(path);
+  renderMenu();
+}
+
+async function deleteSelected() {
+  const ids = [...selectedTweets];
+  const folders = [...selectedFolders].filter(p => p);
+  if (!ids.length && !folders.length) {
+    alert("削除するツイートまたはフォルダを選択してください。\n（チェックを付けます）");
+    return;
+  }
+  let msg = "";
+  if (ids.length) msg += "ツイート " + ids.length + " 件";
+  if (folders.length) msg += (msg ? " / " : "") + "フォルダ " + folders.length + " 個";
+  if (!confirm(msg + " を削除しますか？")) return;
+
+  // 先にローカル反映（体感を速く）
+  if (ids.length) {
+    all = all.filter(it => !ids.includes(it.id));
+    ids.forEach(id => { delete assignments[id]; });
+  }
+  folders.sort((a,b) => b.length - a.length); // 深い方から
+  folders.forEach(path => {
+    removeFolderNode(path);
+    Object.keys(assignments).forEach(id => {
+      const p = assignments[id];
+      if (p === path || (p && p.startsWith(path + "/"))) {
+        delete assignments[id];
+        all = all.filter(it => it.id !== id);
+      }
+    });
+    if (currentPath === path || (currentPath && currentPath.startsWith(path + "/"))) currentPath = "";
+  });
+  selectedTweets.clear();
+  selectedFolders.clear();
+  saveState();
+  renderMenu();
+  render();
+
+  // サーバへ即通知
+  if (canFetchNow()) {
+    try {
+      const r = await fetch(apiUrl("/api/delete"), {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ ids, folders }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || j.ok === false) {
+        // fallback: full state sync
+        await syncStateToServer();
+      }
+    } catch (e) {
+      try { await syncStateToServer(); } catch (e2) {}
+    }
+  }
+}
+
+function removeFolderNode(path) {
+  if (!path) return;
+  const parts = path.split("/");
+  const name = parts.pop();
+  const parentPath = parts.join("/");
+  const parent = findNode(parentPath);
+  if (!parent || !parent.children) return;
+  parent.children = parent.children.filter(c => c.name !== name);
+}
+
 function findNode(path) {
   if (!path) return tree;
   const parts = path.split("/");
@@ -278,36 +396,40 @@ function hasChildren(node) {
 }
 
 async function load() {
-  // リモート Worker があればそこから、なければ静的 JSON
+  // ローカルAPI or Worker の /api/state を優先（urls.txt と同期した最新）
   try {
-    if (canFetchNow() && !isLocalApi()) {
+    if (canFetchNow()) {
       const r = await fetch(apiUrl("/api/state") + "?" + Date.now());
       if (r.ok) {
         const st = await r.json();
         if (st.bookmarks) all = st.bookmarks;
-        if (st.assignments) assignments = st.assignments;
-        // ツリーが空なら bookmarks / assignments から組み立て
-        if (st.tree && st.tree.children && st.tree.children.length) {
+        if (st.assignments) assignments = Object.assign({}, st.assignments || {});
+        // bookmarks の folder も assignments に反映
+        (all || []).forEach(it => {
+          if (it.id && it.folder) assignments[it.id] = it.folder;
+        });
+        // サーバ tree と bookmarks の folder をマージ（欠け防止）
+        const names = new Set();
+        (all || []).forEach(it => names.add(it.folder || "未分類"));
+        Object.values(assignments || {}).forEach(f => names.add(f || "未分類"));
+        const ensureInto = (root, parts) => {
+          let node = root;
+          parts.forEach(p => {
+            if (!node.children) node.children = [];
+            let ch = node.children.find(x => x.name === p);
+            if (!ch) { ch = { name: p, open: true, children: [] }; node.children.push(ch); }
+            node = ch;
+          });
+        };
+        if (st.tree && st.tree.children) {
           tree = st.tree;
         } else {
-          const names = new Set();
-          (all || []).forEach(it => names.add(it.folder || "未分類"));
-          Object.values(assignments || {}).forEach(f => names.add(f || "未分類"));
           tree = { name: "root", open: true, children: [] };
-          const ensure = (parts) => {
-            let node = tree;
-            parts.forEach(p => {
-              if (!node.children) node.children = [];
-              let ch = node.children.find(x => x.name === p);
-              if (!ch) { ch = { name: p, open: true, children: [] }; node.children.push(ch); }
-              node = ch;
-            });
-          };
-          [...names].filter(Boolean).sort().forEach(n => {
-            ensure(String(n).split("/").filter(Boolean));
-          });
         }
-        // ローカルにもキャッシュ
+        [...names].filter(Boolean).forEach(n => {
+          ensureInto(tree, String(n).split("/").filter(Boolean));
+        });
+        tree.open = true;
         saveState();
         renderMenu();
         render();
@@ -319,6 +441,10 @@ async function load() {
   const r = await fetch("data/bookmarks.json?" + Date.now());
   all = await r.json();
   loadState();
+  // 静的JSONからも assignments を補完
+  (all || []).forEach(it => {
+    if (it.id && !(it.id in assignments)) assignments[it.id] = it.folder || "未分類";
+  });
 
   if (!tree.children || tree.children.length === 0) {
     const folders = [...new Set(all.map(x => x.folder || "未分類"))];
@@ -402,11 +528,23 @@ function createRow(path, label, isAll, isOpen, hasChild) {
   span.className = "label";
   span.textContent = label;
 
+  if (!isAll) {
+    const fsel = document.createElement("input");
+    fsel.type = "checkbox";
+    fsel.className = "fsel";
+    fsel.checked = selectedFolders.has(path);
+    fsel.onclick = (e) => toggleFolderSel(path, e);
+    row.appendChild(fsel);
+  }
   row.appendChild(tri);
   row.appendChild(img);
   row.appendChild(span);
+  if (!isAll && selectedFolders.has(path)) row.classList.add("selected");
 
-  row.onclick = () => { currentPath = path; renderMenu(); render(); };
+  row.onclick = (e) => {
+    if (e.target && e.target.classList && e.target.classList.contains("fsel")) return;
+    currentPath = path; renderMenu(); render();
+  };
 
   row.oncontextmenu = (e) => {
     e.preventDefault(); e.stopPropagation();
@@ -445,7 +583,10 @@ function createRow(path, label, isAll, isOpen, hasChild) {
     if (dragType === "tweet" && dragId) {
       // ツイート（ファイル）をフォルダへ
       assignments[dragId] = targetPath || "未分類";
+      const tw = all.find(x => x.id === dragId);
+      if (tw) tw.folder = targetPath || "未分類";
       saveState();
+      syncStateToServer();
       render();
     } else if (dragType === "folder" && dragId) {
       // フォルダを別フォルダの中へ（エクスプローラーと同じ）
@@ -514,6 +655,7 @@ function moveFolder(srcPath, destPath) {
   else if (currentPath.startsWith(srcPath + "/")) currentPath = newPath + currentPath.slice(srcPath.length);
 
   saveState();
+  syncStateToServer();
   renderMenu();
   render();
 }
@@ -544,15 +686,24 @@ function render() {
   content.innerHTML = items.map(it => {
     let media = "";
     (it.media || []).forEach(m => {
-      const src = m.path || m.url || "";
+      let src = m.url || m.path || "";
       if (!src) return;
-      if (m.type === "video") media += `<video src="${src}" controls preload="metadata"></video>`;
-      else media += `<img src="${src}" loading="lazy" alt="">`;
+      // Pages/APK ではローカル相対 path は使えない
+      if (!src.startsWith("http") && !isLocalApi()) return;
+      if (!src.startsWith("http") && isLocalApi()) {
+        /* local media/ok */
+      }
+      if (m.type === "video") media += `<video src="${src}" controls preload="metadata" playsinline></video>`;
+      else media += `<img src="${src}" loading="lazy" alt="" referrerpolicy="no-referrer">`;
     });
     const textHtml = (it.text && it.text.trim()) ? `<div class="text">${esc(it.text)}</div>` : "";
-    return `<div class="tweet" draggable="true" data-id="${it.id}"
+    const sel = selectedTweets.has(it.id) ? " selected" : "";
+    const checked = selectedTweets.has(it.id) ? "checked" : "";
+    return `<div class="tweet${sel}" draggable="true" data-id="${it.id}"
       ondragstart="onTweetDragStart(event,'${it.id}')"
-      ondragend="onTweetDragEnd(event)">${textHtml}<div class="media">${media}</div></div>`;
+      ondragend="onTweetDragEnd(event)">
+      <input type="checkbox" class="sel" ${checked} onclick="toggleTweetSel('${it.id}', event)">
+      ${textHtml}<div class="media">${media}</div></div>`;
   }).join("");
 }
 
@@ -698,6 +849,7 @@ function addFolder(parentPath) {
   // 親を開く（子ができたので▶が出る）
   parent.open = true;
   saveState();
+  syncStateToServer();
   renderMenu();
 }
 
@@ -718,6 +870,7 @@ function deleteFolder(path) {
   });
   if (currentPath === path || currentPath.startsWith(path + "/")) currentPath = "";
   saveState();
+  syncStateToServer();
   renderMenu();
   render();
 }
@@ -750,6 +903,7 @@ function renameFolder(path) {
   else if (currentPath.startsWith(path + "/")) currentPath = newPath + currentPath.slice(path.length);
 
   saveState();
+  syncStateToServer();
   renderMenu();
   render();
 }
@@ -892,6 +1046,28 @@ class ArchiveHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/api/health":
             return self._json(200, {"ok": True, "service": "local"})
+        if parsed.path == "/api/state":
+            # urls.txt 基準の最新 bookmarks（重い再DLはしない）
+            items = load_bookmarks()
+            if not items:
+                rows = parse_urls_txt(URLS_PATH)
+                items = []
+                for u, f in rows:
+                    tid = extract_id(u) or ""
+                    items.append({"id": tid, "url": u, "folder": f, "text": "", "media": []})
+            # tree をフォルダ名から生成
+            names = sorted({(it.get("folder") or DEFAULT_FOLDER) for it in items})
+            tree = build_tree_from_folders(names) if "build_tree_from_folders" in globals() else {
+                "name": "root", "open": True,
+                "children": [{"name": n, "open": True, "children": []} for n in names],
+            }
+            assignments = {it["id"]: (it.get("folder") or DEFAULT_FOLDER) for it in items if it.get("id")}
+            return self._json(200, {
+                "bookmarks": items,
+                "tree": tree,
+                "assignments": assignments,
+                "pc_online": True,
+            })
         return super().do_GET()
 
     def do_POST(self):
@@ -902,6 +1078,70 @@ class ArchiveHandler(SimpleHTTPRequestHandler):
             data = json.loads(raw.decode("utf-8") or "{}")
         except Exception:
             return self._json(400, {"ok": False, "error": "JSON不正"})
+
+        if parsed.path == "/api/state":
+            # フォルダ構成・割り当て・bookmarks をまとめて保存
+            bookmarks = data.get("bookmarks")
+            assignments = data.get("assignments") or {}
+            if isinstance(bookmarks, list) and bookmarks:
+                # folder を assignments 優先で正規化
+                items = []
+                folders = []
+                for b in bookmarks:
+                    tid = b.get("id") or extract_id(b.get("url") or "") or ""
+                    folder = assignments.get(tid) or b.get("folder") or DEFAULT_FOLDER
+                    url = b.get("url") or (f"https://x.com/i/status/{tid}" if tid else "")
+                    if not tid or not url:
+                        continue
+                    items.append({"id": tid, "url": url, "folder": folder})
+                    if folder not in folders:
+                        folders.append(folder)
+                if items:
+                    write_urls_txt(items)
+                    write_catalog(folders, items)
+                # bookmarks.json は本文・media をなるべく維持
+                old_b = {x.get("id"): x for x in load_bookmarks() if x.get("id")}
+                merged = []
+                for b in bookmarks:
+                    tid = b.get("id") or ""
+                    prev = old_b.get(tid) or {}
+                    folder = assignments.get(tid) or b.get("folder") or prev.get("folder") or DEFAULT_FOLDER
+                    merged.append({
+                        "id": tid,
+                        "url": b.get("url") or prev.get("url") or "",
+                        "folder": folder,
+                        "text": b.get("text") if b.get("text") is not None else prev.get("text") or "",
+                        "media": b.get("media") if b.get("media") is not None else prev.get("media") or [],
+                    })
+                if merged:
+                    save_bookmarks(merged)
+            return self._json(200, {"ok": True})
+
+        if parsed.path == "/api/delete":
+            ids = set(str(x) for x in (data.get("ids") or []) if x)
+            folders = [str(x) for x in (data.get("folders") or []) if x]
+            folders = sorted(folders, key=len, reverse=True)
+            folders_cat, items = load_catalog()
+            if ids:
+                items = [it for it in items if it.get("id") not in ids]
+            for fp in folders:
+                items = [it for it in items if not (
+                    (it.get("folder") or "") == fp or (it.get("folder") or "").startswith(fp + "/")
+                )]
+            # フォルダ一覧再構築
+            folders_cat = sorted({it.get("folder") or DEFAULT_FOLDER for it in items})
+            write_urls_txt(items)
+            write_catalog(folders_cat, items)
+            bookmarks = load_bookmarks()
+            if ids:
+                bookmarks = [b for b in bookmarks if b.get("id") not in ids]
+            for fp in folders:
+                bookmarks = [b for b in bookmarks if not (
+                    (b.get("folder") or "") == fp or (b.get("folder") or "").startswith(fp + "/")
+                )]
+            save_bookmarks(bookmarks)
+            print(f"[api/delete] ids={len(ids)} folders={folders}", flush=True)
+            return self._json(200, {"ok": True})
 
         if parsed.path == "/api/add":
             url = (data.get("url") or "").strip()
@@ -1022,8 +1262,34 @@ def register_pc_with_worker(public_url: str):
 def start_local_server(port=8080):
     ARCHIVE.mkdir(parents=True, exist_ok=True)
     (ARCHIVE / "data").mkdir(parents=True, exist_ok=True)
-    if not (ARCHIVE / "index.html").exists():
-        (ARCHIVE / "index.html").write_text(inject_api_base(VIEWER_HTML), encoding="utf-8")
+    # 毎回最新の VIEWER_HTML を書き出す（古い index.html が残るとフォルダ同期が効かない）
+    (ARCHIVE / "index.html").write_text(inject_api_base(VIEWER_HTML), encoding="utf-8")
+    # urls.txt にあるフォルダ・URL を bookmarks に反映（表示欠け防止）
+    try:
+        rows = parse_urls_txt(URLS_PATH)
+        if rows:
+            old_b = {x.get("id"): x for x in load_bookmarks() if x.get("id")}
+            merged = []
+            folders = []
+            for u, f in rows:
+                tid = extract_id(u) or ""
+                if not tid:
+                    continue
+                prev = old_b.get(tid) or {}
+                merged.append({
+                    "id": tid,
+                    "url": u,
+                    "folder": f or DEFAULT_FOLDER,
+                    "text": prev.get("text") or "",
+                    "media": prev.get("media") or [],
+                })
+                if f not in folders:
+                    folders.append(f)
+            if merged:
+                save_bookmarks(merged)
+                print(f"bookmarks を urls.txt から同期: {len(merged)} 件", flush=True)
+    except Exception as e:
+        print(f"bookmarks 同期スキップ: {e}", flush=True)
     try:
         server = ThreadingHTTPServer(("127.0.0.1", port), ArchiveHandler)
     except OSError as e:
@@ -1039,7 +1305,7 @@ def start_local_server(port=8080):
 # ---------- Cloudflare Worker（Pages から即取得用） ----------
 WORKER_DIR = ROOT / "worker"
 API_BASE_FILE = ROOT / "api_base.txt"
-WORKER_JS = '\nexport default {\n  async fetch(request, env, ctx) {\n    const url = new URL(request.url);\n    const cors = {\n      "Access-Control-Allow-Origin": "*",\n      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",\n      "Access-Control-Allow-Headers": "Content-Type",\n    };\n    if (request.method === "OPTIONS") {\n      return new Response(null, { status: 204, headers: cors });\n    }\n\n    const json = (obj, status = 200) =>\n      new Response(JSON.stringify(obj), {\n        status,\n        headers: { "Content-Type": "application/json; charset=utf-8", ...cors },\n      });\n\n    const kv = env.TWEET_ARCHIVE;\n    if (!kv) return json({ ok: false, error: "KV not bound" }, 500);\n\n    const getState = async () => {\n      const raw = await kv.get("state");\n      let st;\n      if (!raw) st = { bookmarks: [], tree: { name: "root", open: true, children: [] }, assignments: {} };\n      else {\n        try { st = JSON.parse(raw); } catch { st = { bookmarks: [], tree: { name: "root", open: true, children: [] }, assignments: {} }; }\n      }\n      st.pc_api_base = (await kv.get("pc_api_base")) || "";\n      st.pc_online = false;\n      if (st.pc_api_base) {\n        try {\n          const h = await fetch(st.pc_api_base.replace(/\\/$/, "") + "/api/health", {\n            signal: AbortSignal.timeout(2500),\n          });\n          st.pc_online = h.ok;\n        } catch { st.pc_online = false; }\n      }\n      return st;\n    };\n    const putState = async (st) => {\n      const copy = { ...st };\n      delete copy.pc_api_base;\n      delete copy.pc_online;\n      await kv.put("state", JSON.stringify(copy));\n    };\n\n    const extractId = (text) => {\n      const s = (text || "").trim();\n      const m = s.match(/\\/status\\/(\\d+)/);\n      if (m) return m[1];\n      if (/^\\d+$/.test(s)) return s;\n      return null;\n    };\n\n    const fetchTweet = async (tid) => {\n      const api = `https://cdn.syndication.twimg.com/tweet-result?id=${tid}&lang=ja&token=x`;\n      const r = await fetch(api, { headers: { "User-Agent": "Mozilla/5.0" } });\n      if (!r.ok) throw new Error("syndication HTTP " + r.status);\n      const data = await r.json();\n      if (data.__typename === "TweetTombstone") return { text: "", media: [] };\n      const text = data.text || "";\n      const medias = data.mediaDetails || data.photos || [];\n      const media = [];\n      for (const m of medias) {\n        if (!m || typeof m !== "object") continue;\n        let murl = m.media_url_https || m.url || "";\n        if (!murl || !murl.includes("pbs.twimg.com")) continue;\n        if (!murl.includes("name=") && !murl.includes("format=")) murl += "?name=large";\n        const type = (m.type === "video" || murl.endsWith(".mp4")) ? "video" : "image";\n        media.push({ type, path: murl, url: murl });\n      }\n      return { text, media };\n    };\n\n    // PC ローカルAPIへ中継（トンネルURL）\n    const proxyToPc = async (path, bodyObj) => {\n      const base = (await kv.get("pc_api_base")) || "";\n      if (!base) return null;\n      try {\n        const r = await fetch(base.replace(/\\/$/, "") + path, {\n          method: "POST",\n          headers: { "Content-Type": "application/json" },\n          body: JSON.stringify(bodyObj || {}),\n          signal: AbortSignal.timeout(120000),\n        });\n        const data = await r.json().catch(() => ({}));\n        if (!r.ok) return { ok: false, error: data.error || ("PC HTTP " + r.status), via: "pc" };\n        return { ...data, via: "pc" };\n      } catch (e) {\n        return { ok: false, error: String(e), via: "pc", offline: true };\n      }\n    };\n\n    try {\n      if (url.pathname === "/api/health" && request.method === "GET") {\n        return json({ ok: true, service: "worker" });\n      }\n\n      if (url.pathname === "/api/register_pc" && request.method === "POST") {\n        const body = await request.json();\n        const pc = (body.url || "").trim().replace(/\\/$/, "");\n        if (!pc.startsWith("http")) return json({ ok: false, error: "url invalid" }, 400);\n        await kv.put("pc_api_base", pc);\n        return json({ ok: true, pc_api_base: pc });\n      }\n\n      if (url.pathname === "/api/unregister_pc" && request.method === "POST") {\n        await kv.delete("pc_api_base");\n        return json({ ok: true });\n      }\n\n      if (url.pathname === "/api/state" && request.method === "GET") {\n        return json(await getState());\n      }\n\n      if (url.pathname === "/api/state" && request.method === "POST") {\n        // 可能なら PC へも伝えるが、基本は KV\n        const body = await request.json();\n        const st = await getState();\n        if (body.tree) st.tree = body.tree;\n        if (body.assignments) st.assignments = body.assignments;\n        if (body.bookmarks) st.bookmarks = body.bookmarks;\n        await putState(st);\n        return json({ ok: true });\n      }\n\n      if (url.pathname === "/api/add" && request.method === "POST") {\n        const body = await request.json();\n        // 1) PC がオンラインなら PC に書いて urls.txt 更新\n        const proxied = await proxyToPc("/api/add", body);\n        if (proxied && proxied.ok) {\n          // KV 側も合わせておく\n          try {\n            const st = await getState();\n            const item = proxied.item;\n            if (item) {\n              st.bookmarks = (st.bookmarks || []).filter((b) => b.id !== item.id);\n              st.bookmarks.push(item);\n              st.assignments = st.assignments || {};\n              st.assignments[item.id] = item.folder || body.folder || "未分類";\n              await putState(st);\n            }\n          } catch (e) {}\n          return json(proxied);\n        }\n        // 2) PC オフライン → Worker だけで取得・KV保存\n        const raw = (body.url || "").trim();\n        const folder = (body.folder || "未分類").trim() || "未分類";\n        const tid = extractId(raw);\n        if (!tid) return json({ ok: false, error: "URL不正" }, 400);\n        const twUrl = raw.startsWith("http") ? raw.split("?")[0].split("#")[0] : `https://x.com/i/status/${tid}`;\n        const { text, media } = await fetchTweet(tid);\n        const item = { id: tid, url: twUrl, folder, text, media };\n        const st = await getState();\n        st.bookmarks = (st.bookmarks || []).filter((b) => b.id !== tid);\n        st.bookmarks.push(item);\n        st.assignments = st.assignments || {};\n        st.assignments[tid] = folder;\n        if (!st.tree) st.tree = { name: "root", open: true, children: [] };\n        const ensureFolder = (name) => {\n          const parts = String(name).split("/").filter(Boolean);\n          let node = st.tree;\n          for (const p of parts) {\n            if (!node.children) node.children = [];\n            let ch = node.children.find((x) => x.name === p);\n            if (!ch) { ch = { name: p, open: true, children: [] }; node.children.push(ch); }\n            node = ch;\n          }\n        };\n        ensureFolder(folder);\n        await putState(st);\n        return json({\n          ok: true,\n          item,\n          via: "worker",\n          warning: "PCオフラインのため urls.txt には未反映。python 起動＋トンネル接続後に同期されます",\n        });\n      }\n\n      if (url.pathname === "/api/move" && request.method === "POST") {\n        const body = await request.json();\n        const proxied = await proxyToPc("/api/move", body);\n        if (proxied && proxied.ok) {\n          try {\n            const st = await getState();\n            const tid = String(body.id || "");\n            const folder = (body.folder || "未分類").trim() || "未分類";\n            for (const b of st.bookmarks || []) {\n              if (b.id === tid) b.folder = folder;\n            }\n            st.assignments = st.assignments || {};\n            st.assignments[tid] = folder;\n            await putState(st);\n          } catch (e) {}\n          return json(proxied);\n        }\n        const tid = String(body.id || "");\n        const folder = (body.folder || "未分類").trim() || "未分類";\n        if (!tid) return json({ ok: false, error: "id空" }, 400);\n        const st = await getState();\n        let found = false;\n        for (const b of st.bookmarks || []) {\n          if (b.id === tid) { b.folder = folder; found = true; }\n        }\n        if (!found) return json({ ok: false, error: "not found" }, 404);\n        st.assignments = st.assignments || {};\n        st.assignments[tid] = folder;\n        await putState(st);\n        return json({ ok: true, via: "worker", warning: "PCオフラインのため urls.txt 未反映" });\n      }\n\n      if (url.pathname === "/api/sync" && request.method === "POST") {\n        const body = await request.json();\n        const st = await getState();\n        if (Array.isArray(body.bookmarks)) st.bookmarks = body.bookmarks;\n        if (body.tree) st.tree = body.tree;\n        if (body.assignments) st.assignments = body.assignments;\n        await putState(st);\n        return json({ ok: true, count: (st.bookmarks || []).length });\n      }\n\n      return json({ ok: false, error: "not found", path: url.pathname }, 404);\n    } catch (e) {\n      return json({ ok: false, error: String(e) }, 500);\n    }\n  },\n};\n'
+WORKER_JS = 'export default {\n  async fetch(request, env, ctx) {\n    const url = new URL(request.url);\n    const cors = {\n      "Access-Control-Allow-Origin": "*",\n      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",\n      "Access-Control-Allow-Headers": "Content-Type",\n    };\n    if (request.method === "OPTIONS") {\n      return new Response(null, { status: 204, headers: cors });\n    }\n\n    const json = (obj, status = 200) =>\n      new Response(JSON.stringify(obj), {\n        status,\n        headers: { "Content-Type": "application/json; charset=utf-8", ...cors },\n      });\n\n    const kv = env.TWEET_ARCHIVE;\n    if (!kv) return json({ ok: false, error: "KV not bound" }, 500);\n\n    const getState = async () => {\n      const raw = await kv.get("state");\n      let st;\n      if (!raw) st = { bookmarks: [], tree: { name: "root", open: true, children: [] }, assignments: {} };\n      else {\n        try { st = JSON.parse(raw); } catch { st = { bookmarks: [], tree: { name: "root", open: true, children: [] }, assignments: {} }; }\n      }\n      st.pc_api_base = (await kv.get("pc_api_base")) || "";\n      st.pc_online = false;\n      if (st.pc_api_base) {\n        try {\n          const h = await fetch(st.pc_api_base.replace(/\\/$/, "") + "/api/health", {\n            signal: AbortSignal.timeout(2500),\n          });\n          st.pc_online = h.ok;\n        } catch { st.pc_online = false; }\n      }\n      return st;\n    };\n    const putState = async (st) => {\n      const copy = { ...st };\n      delete copy.pc_api_base;\n      delete copy.pc_online;\n      await kv.put("state", JSON.stringify(copy));\n    };\n\n    const extractId = (text) => {\n      const s = (text || "").trim();\n      const m = s.match(/\\/status\\/(\\d+)/);\n      if (m) return m[1];\n      if (/^\\d+$/.test(s)) return s;\n      return null;\n    };\n\n    const fetchTweet = async (tid) => {\n      const api = `https://cdn.syndication.twimg.com/tweet-result?id=${tid}&lang=ja&token=x`;\n      const r = await fetch(api, { headers: { "User-Agent": "Mozilla/5.0" } });\n      if (!r.ok) throw new Error("syndication HTTP " + r.status);\n      const data = await r.json();\n      if (data.__typename === "TweetTombstone") return { text: "", media: [] };\n      const text = data.text || "";\n      let medias = data.mediaDetails || data.photos || [];\n      if (!medias.length && data.entities && data.entities.media) medias = data.entities.media;\n      if (!medias.length && data.extended_entities && data.extended_entities.media) medias = data.extended_entities.media;\n      const media = [];\n      for (const m of medias) {\n        if (!m || typeof m !== "object") continue;\n        let murl = m.media_url_https || m.media_url || m.url || "";\n        const mtype = m.type || "photo";\n        if (mtype === "video" || mtype === "animated_gif") {\n          let vurl = murl;\n          const variants = (m.video_info && m.video_info.variants) || [];\n          const mp4s = variants.filter(v => v.content_type === "video/mp4" && v.url);\n          mp4s.sort((a,b) => (b.bitrate || 0) - (a.bitrate || 0));\n          if (mp4s.length) vurl = mp4s[0].url;\n          if (vurl) media.push({ type: "video", path: vurl, url: vurl });\n          continue;\n        }\n        if (!murl || (!murl.includes("pbs.twimg.com") && !murl.includes("twimg.com"))) continue;\n        if (murl.includes("pbs.twimg.com") && !murl.includes("name=") && !murl.includes("format=")) murl += "?name=large";\n        media.push({ type: "image", path: murl, url: murl });\n      }\n      return { text, media };\n    };\n\n    const proxyToPc = async (path, bodyObj) => {\n      const base = (await kv.get("pc_api_base")) || "";\n      if (!base) return null;\n      try {\n        const r = await fetch(base.replace(/\\/$/, "") + path, {\n          method: "POST",\n          headers: { "Content-Type": "application/json" },\n          body: JSON.stringify(bodyObj || {}),\n          signal: AbortSignal.timeout(120000),\n        });\n        const data = await r.json().catch(() => ({}));\n        if (!r.ok) return { ok: false, error: data.error || ("PC HTTP " + r.status), via: "pc" };\n        return { ...data, via: "pc" };\n      } catch (e) {\n        return { ok: false, error: String(e), via: "pc", offline: true };\n      }\n    };\n\n    try {\n      if (url.pathname === "/api/health" && request.method === "GET") {\n        return json({ ok: true, service: "worker" });\n      }\n\n      if (url.pathname === "/api/register_pc" && request.method === "POST") {\n        const body = await request.json();\n        const pc = (body.url || "").trim().replace(/\\/$/, "");\n        if (!pc.startsWith("http")) return json({ ok: false, error: "url invalid" }, 400);\n        await kv.put("pc_api_base", pc);\n        return json({ ok: true, pc_api_base: pc });\n      }\n\n      if (url.pathname === "/api/unregister_pc" && request.method === "POST") {\n        await kv.delete("pc_api_base");\n        return json({ ok: true });\n      }\n\n      if (url.pathname === "/api/state" && request.method === "GET") {\n        return json(await getState());\n      }\n\n      if (url.pathname === "/api/state" && request.method === "POST") {\n        const body = await request.json();\n        const st = await getState();\n        if (body.tree) st.tree = body.tree;\n        if (body.assignments) st.assignments = body.assignments;\n        if (body.bookmarks) st.bookmarks = body.bookmarks;\n        await putState(st);\n        return json({ ok: true });\n      }\n\n      if (url.pathname === "/api/add" && request.method === "POST") {\n        const body = await request.json();\n        const proxied = await proxyToPc("/api/add", body);\n        if (proxied && proxied.ok) {\n          try {\n            const st = await getState();\n            const item = proxied.item;\n            if (item) {\n              st.bookmarks = (st.bookmarks || []).filter((b) => b.id !== item.id);\n              st.bookmarks.push(item);\n              st.assignments = st.assignments || {};\n              st.assignments[item.id] = item.folder || body.folder || "未分類";\n              await putState(st);\n            }\n          } catch (e) {}\n          return json(proxied);\n        }\n        const raw = (body.url || "").trim();\n        const folder = (body.folder || "未分類").trim() || "未分類";\n        const tid = extractId(raw);\n        if (!tid) return json({ ok: false, error: "URL不正" }, 400);\n        const twUrl = raw.startsWith("http") ? raw.split("?")[0].split("#")[0] : `https://x.com/i/status/${tid}`;\n        const { text, media } = await fetchTweet(tid);\n        const item = { id: tid, url: twUrl, folder, text, media };\n        const st = await getState();\n        st.bookmarks = (st.bookmarks || []).filter((b) => b.id !== tid);\n        st.bookmarks.push(item);\n        st.assignments = st.assignments || {};\n        st.assignments[tid] = folder;\n        if (!st.tree) st.tree = { name: "root", open: true, children: [] };\n        const ensureFolder = (name) => {\n          const parts = String(name).split("/").filter(Boolean);\n          let node = st.tree;\n          for (const p of parts) {\n            if (!node.children) node.children = [];\n            let ch = node.children.find((x) => x.name === p);\n            if (!ch) { ch = { name: p, open: true, children: [] }; node.children.push(ch); }\n            node = ch;\n          }\n        };\n        ensureFolder(folder);\n        await putState(st);\n        return json({\n          ok: true,\n          item,\n          via: "worker",\n          warning: "PCオフラインのため urls.txt には未反映",\n        });\n      }\n\n      if (url.pathname === "/api/move" && request.method === "POST") {\n        const body = await request.json();\n        const proxied = await proxyToPc("/api/move", body);\n        if (proxied && proxied.ok) {\n          try {\n            const st = await getState();\n            const tid = String(body.id || "");\n            const folder = (body.folder || "未分類").trim() || "未分類";\n            for (const b of st.bookmarks || []) {\n              if (b.id === tid) b.folder = folder;\n            }\n            st.assignments = st.assignments || {};\n            st.assignments[tid] = folder;\n            await putState(st);\n          } catch (e) {}\n          return json(proxied);\n        }\n        const tid = String(body.id || "");\n        const folder = (body.folder || "未分類").trim() || "未分類";\n        if (!tid) return json({ ok: false, error: "id空" }, 400);\n        const st = await getState();\n        let found = false;\n        for (const b of st.bookmarks || []) {\n          if (b.id === tid) { b.folder = folder; found = true; }\n        }\n        if (!found) return json({ ok: false, error: "not found" }, 404);\n        st.assignments = st.assignments || {};\n        st.assignments[tid] = folder;\n        await putState(st);\n        return json({ ok: true, via: "worker" });\n      }\n\n      if (url.pathname === "/api/delete" && request.method === "POST") {\n        const body = await request.json();\n        const proxied = await proxyToPc("/api/delete", body);\n        if (proxied && proxied.ok) {\n          // still update KV for Pages\n        }\n        const ids = new Set((body.ids || []).map(String).filter(Boolean));\n        let folders = (body.folders || []).map(String).filter(Boolean);\n        folders.sort((a, b) => b.length - a.length);\n        const st = await getState();\n        st.bookmarks = (st.bookmarks || []).filter((b) => {\n          if (ids.has(String(b.id))) return false;\n          const f = b.folder || "";\n          for (const fp of folders) {\n            if (f === fp || f.startsWith(fp + "/")) return false;\n          }\n          return true;\n        });\n        st.assignments = st.assignments || {};\n        for (const id of ids) delete st.assignments[id];\n        for (const id of Object.keys(st.assignments)) {\n          const f = st.assignments[id] || "";\n          for (const fp of folders) {\n            if (f === fp || f.startsWith(fp + "/")) {\n              delete st.assignments[id];\n              break;\n            }\n          }\n        }\n        const removeFromTree = (node, parts) => {\n          if (!parts.length || !node.children) return;\n          if (parts.length === 1) {\n            node.children = node.children.filter((c) => c.name !== parts[0]);\n            return;\n          }\n          const ch = (node.children || []).find((c) => c.name === parts[0]);\n          if (ch) removeFromTree(ch, parts.slice(1));\n        };\n        if (!st.tree) st.tree = { name: "root", open: true, children: [] };\n        for (const fp of folders) {\n          removeFromTree(st.tree, fp.split("/").filter(Boolean));\n        }\n        await putState(st);\n        return json({ ok: true, deleted_ids: [...ids], deleted_folders: folders, via: (proxied && proxied.ok) ? "pc+worker" : "worker" });\n      }\n\n      if (url.pathname === "/api/sync" && request.method === "POST") {\n        const body = await request.json();\n        const st = await getState();\n        if (Array.isArray(body.bookmarks)) st.bookmarks = body.bookmarks;\n        if (body.tree) st.tree = body.tree;\n        if (body.assignments) st.assignments = body.assignments;\n        await putState(st);\n        return json({ ok: true, count: (st.bookmarks || []).length });\n      }\n\n      return json({ ok: false, error: "not found", path: url.pathname }, 404);\n    } catch (e) {\n      return json({ ok: false, error: String(e) }, 500);\n    }\n  },\n};\n'
 def write_worker_files(kv_id: str = "REPLACE_ME"):
     WORKER_DIR.mkdir(parents=True, exist_ok=True)
     (WORKER_DIR / "worker.js").write_text(WORKER_JS.strip() + "\n", encoding="utf-8")
@@ -1176,7 +1442,7 @@ def get_api_base():
 def pull_and_merge_from_worker(api_base: str):
     """Worker(KV) の追加分を urls.txt / catalog に取り込む"""
     if not api_base:
-        return
+        return 0, 0
     try:
         req = urllib.request.Request(
             api_base.rstrip("/") + "/api/state",
@@ -1186,12 +1452,12 @@ def pull_and_merge_from_worker(api_base: str):
             st = json.loads(r.read().decode("utf-8"))
     except Exception as e:
         print(f"Worker からの取得失敗: {e}", flush=True)
-        return
+        return 0, 0
 
     remote_items = st.get("bookmarks") or []
     if not remote_items:
         print("Worker に bookmarks なし", flush=True)
-        return
+        return 0, 0
 
     folders, local_items = load_catalog()
     by_id = {it.get("id"): it for it in local_items if it.get("id")}
@@ -1206,7 +1472,6 @@ def pull_and_merge_from_worker(api_base: str):
         if folder not in folders:
             folders.append(folder)
         if tid in by_id:
-            # フォルダだけリモート優先で更新（ユーザーが Pages で移動した分）
             if by_id[tid].get("folder") != folder:
                 by_id[tid]["folder"] = folder
                 updated += 1
@@ -1218,6 +1483,90 @@ def pull_and_merge_from_worker(api_base: str):
     write_urls_txt(local_items)
     write_catalog(folders, local_items)
     print(f"Worker → urls.txt 反映: 追加 {added} / フォルダ更新 {updated}", flush=True)
+    return added, updated
+
+
+def _has_local_media(media_list) -> bool:
+    if not media_list:
+        return False
+    for m in media_list:
+        p = (m.get("path") or m.get("url") or "")
+        if p.startswith("media/"):
+            if (ARCHIVE / p).exists():
+                return True
+        elif p.startswith("http"):
+            # CDN だけの場合は「未ダウンロード」扱い
+            continue
+    return False
+
+
+def ensure_local_media_from_urls():
+    """urls.txt 全件について、ローカルに本文/media が無ければ syndication で取得して保存"""
+    rows = parse_urls_txt(URLS_PATH)
+    if not rows:
+        return
+    ARCHIVE.mkdir(parents=True, exist_ok=True)
+    MEDIA.mkdir(parents=True, exist_ok=True)
+    bookmarks = load_bookmarks()
+    by_id = {b.get("id"): b for b in bookmarks if b.get("id")}
+    changed = 0
+    for i, (url, folder) in enumerate(rows, 1):
+        tid = extract_id(url) or ""
+        if not tid:
+            continue
+        existing = by_id.get(tid)
+        need = (
+            existing is None
+            or not (existing.get("text") or "").strip()
+            or not _has_local_media(existing.get("media") or [])
+        )
+        # テキストはあるが画像がCDNのみ／無し → 再取得
+        if existing and (existing.get("text") or "").strip():
+            medias = existing.get("media") or []
+            if medias and _has_local_media(medias):
+                need = False
+            elif not medias:
+                # 画像無しツイートの可能性 → テキストあればスキップ可だが
+                # 一度もローカル取得していない場合は再取得
+                if existing.get("_local_fetched"):
+                    need = False
+        if not need:
+            continue
+        print(f"  [取得] {tid} ({folder})", flush=True)
+        text, media = fetch_and_save_media(url, tid)
+        item = {
+            "id": tid,
+            "url": url,
+            "folder": folder,
+            "text": text,
+            "media": media,
+            "_local_fetched": True,
+        }
+        by_id[tid] = item
+        changed += 1
+    if changed:
+        # folder は urls 優先で既に by_id に入っている
+        items = list(by_id.values())
+        # urls 順に寄せる
+        ordered = []
+        seen = set()
+        for url, folder in rows:
+            tid = extract_id(url) or ""
+            if tid in by_id and tid not in seen:
+                it = dict(by_id[tid])
+                it["folder"] = folder
+                it.pop("_local_fetched", None)
+                ordered.append(it)
+                seen.add(tid)
+        for tid, it in by_id.items():
+            if tid not in seen:
+                x = dict(it)
+                x.pop("_local_fetched", None)
+                ordered.append(x)
+        save_bookmarks(ordered)
+        print(f"ローカル取得完了: {changed} 件（画像は archive/media/）", flush=True)
+    else:
+        print("追加取得なし（すべてローカル済み）", flush=True)
 
 def inject_api_base(html: str) -> str:
 
@@ -1250,6 +1599,121 @@ def build_tree_from_folders(folder_names):
         parts = [x for x in name.replace("\\", "/").split("/") if x]
         ensure_path(parts)
     return root
+
+
+def fetch_cdn_media(tid: str):
+    """ディスク保存なしで syndication から CDN メディアURLだけ取る（Pages表示用）"""
+    if not tid:
+        return [], ""
+    api = f"https://cdn.syndication.twimg.com/tweet-result?id={tid}&lang=ja&token=x"
+    try:
+        req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode())
+        if data.get("__typename") == "TweetTombstone":
+            return [], ""
+        text = data.get("text") or ""
+        medias = data.get("mediaDetails") or data.get("photos") or []
+        out = []
+        for m in medias:
+            if not isinstance(m, dict):
+                continue
+            murl = m.get("media_url_https") or m.get("url") or ""
+            if not murl:
+                continue
+            # pbs / video twimg
+            if "twimg.com" not in murl and "video.twimg.com" not in murl:
+                continue
+            if "pbs.twimg.com" in murl and "name=" not in murl and "format=" not in murl:
+                murl = murl + "?name=large"
+            mtype = m.get("type") or "photo"
+            if mtype == "video" or murl.endswith(".mp4"):
+                # video は mp4 直リンク優先
+                vurl = murl
+                variants = (m.get("video_info") or {}).get("variants") or []
+                mp4s = [v for v in variants if v.get("content_type") == "video/mp4" and v.get("url")]
+                if mp4s:
+                    mp4s.sort(key=lambda x: x.get("bitrate") or 0, reverse=True)
+                    vurl = mp4s[0]["url"]
+                out.append({"type": "video", "path": vurl, "url": vurl})
+            else:
+                out.append({"type": "image", "path": murl, "url": murl})
+        return out, text
+    except Exception as e:
+        print(f"  CDN media 取得失敗 {tid}: {e}", flush=True)
+        return [], ""
+
+
+def bookmarks_for_worker(items):
+    """Worker/Pages 向け: media を必ず https の CDN URL にする"""
+    out = []
+    for it in items:
+        tid = it.get("id") or extract_id(it.get("url") or "") or ""
+        folder = it.get("folder") or DEFAULT_FOLDER
+        url = it.get("url") or (f"https://x.com/i/status/{tid}" if tid else "")
+        text = it.get("text") or ""
+        media = it.get("media") or []
+        # すでに http の media があるか
+        http_media = []
+        for m in media:
+            p = (m.get("path") or m.get("url") or "")
+            if p.startswith("http"):
+                http_media.append({"type": m.get("type") or "image", "path": p, "url": p})
+        if not http_media and tid:
+            cdn, t2 = fetch_cdn_media(tid)
+            if cdn:
+                http_media = cdn
+            if (not text or text.startswith("（未取得）")) and t2:
+                text = t2
+        out.append({
+            "id": tid,
+            "url": url,
+            "folder": folder,
+            "text": text,
+            "media": http_media,
+        })
+    return out
+
+
+
+def quick_push_cdn_to_worker(api_base: str, items=None):
+    """本文・フォルダに加え、画像は CDN URL 付きで Worker を更新（高速）"""
+    if not api_base:
+        return
+    if items is None:
+        items = load_bookmarks()
+        if not items:
+            rows = parse_urls_txt(URLS_PATH)
+            items = [{"id": extract_id(u) or "", "url": u, "folder": f, "text": "", "media": []} for u, f in rows]
+    # ローカル bookmarks の text を優先マージ
+    local_b = {b.get("id"): b for b in load_bookmarks() if b.get("id")}
+    merged = []
+    for it in items:
+        tid = it.get("id") or extract_id(it.get("url") or "") or ""
+        prev = local_b.get(tid) or {}
+        merged.append({
+            "id": tid,
+            "url": it.get("url") or prev.get("url") or "",
+            "folder": it.get("folder") or prev.get("folder") or DEFAULT_FOLDER,
+            "text": prev.get("text") or it.get("text") or "",
+            "media": prev.get("media") or it.get("media") or [],
+        })
+    remote_items = bookmarks_for_worker(merged)
+    folder_set = {it.get("folder") or DEFAULT_FOLDER for it in remote_items}
+    assignments = {it["id"]: it.get("folder") or DEFAULT_FOLDER for it in remote_items if it.get("id")}
+    tree = build_tree_from_folders(folder_set)
+    payload = {"bookmarks": remote_items, "tree": tree, "assignments": assignments}
+    req = urllib.request.Request(
+        api_base.rstrip("/") + "/api/sync",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "tweet-archive-py"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as r:
+        print(f"Worker CDN同期: {r.read().decode()[:180]}", flush=True)
+        n_img = sum(1 for it in remote_items if it.get("media"))
+        print(f"  items={len(remote_items)} with_media={n_img}", flush=True)
+
 
 def sync_bookmarks_to_worker(api_base: str):
     """urls.txt / bookmarks のフォルダ構造ごと Worker に載せる"""
@@ -1288,8 +1752,9 @@ def sync_bookmarks_to_worker(api_base: str):
             it["folder"] = f
 
     tree = build_tree_from_folders(folder_set)
+    remote_items = bookmarks_for_worker(items)
     payload = {
-        "bookmarks": items,
+        "bookmarks": remote_items,
         "tree": tree,
         "assignments": assignments,
     }
@@ -1387,8 +1852,12 @@ def do_fetch_and_deploy():
     # Worker に同期（Pages 側で同じデータを見られるように）
     api_base = get_api_base()
     if api_base:
-        print("=== Worker へ同期 ===", flush=True)
-        sync_bookmarks_to_worker(api_base)
+        print("=== Worker へ CDN画像つき同期 ===", flush=True)
+        try:
+            quick_push_cdn_to_worker(api_base)
+        except Exception as e:
+            print(f"quick_push失敗、fallback: {e}", flush=True)
+            sync_bookmarks_to_worker(api_base)
 
     print("=== wrangler を探しています ===", flush=True)
     base = find_wrangler()
@@ -1480,6 +1949,17 @@ class App(tk.Tk):
                 ))
             threading.Thread(target=_tunnel, daemon=True).start()
         self.after(500, self.auto_do_all)
+        self.after(2000, self.poll_worker_sync)
+        def _boot_cdn():
+            api = get_api_base()
+            if not api:
+                return
+            try:
+                print("=== 起動時 Worker へ画像URL同期 ===", flush=True)
+                quick_push_cdn_to_worker(api)
+            except Exception as e:
+                print(f"起動時CDN同期: {e}", flush=True)
+        threading.Thread(target=_boot_cdn, daemon=True).start()
 
     def refresh_list(self):
         self.tree.delete(*self.tree.get_children())
@@ -1493,6 +1973,44 @@ class App(tk.Tk):
 
     def save(self):
         self.auto_save()
+
+
+    def poll_worker_sync(self):
+        """Pages/Worker → urls.txt / GUI を高速同期（重い画像DLはしない）"""
+        def work():
+            api = get_api_base()
+            if not api:
+                self.after(8000, self.poll_worker_sync)
+                return
+            try:
+                before = {(it.get("id"), it.get("folder")) for it in self.items}
+                result = pull_and_merge_from_worker(api)
+                folders, items = load_catalog()
+                after = {(it.get("id"), it.get("folder")) for it in items}
+                changed = before != after
+                # 新規分だけ CDN URL を Worker に載せる（Pages画像用）
+                if changed:
+                    try:
+                        quick_push_cdn_to_worker(api, items)
+                    except Exception as e:
+                        print(f"CDN push: {e}", flush=True)
+                def apply():
+                    self.folders = folders or self.folders
+                    self.items = items
+                    try:
+                        self.folder_combo["values"] = self.folders
+                    except Exception:
+                        pass
+                    self.refresh_list()
+                    if changed:
+                        self.status.configure(text=f"同期OK {len(self.items)}件")
+                    self.after(5000, self.poll_worker_sync)
+                self.after(0, apply)
+            except Exception as e:
+                print(f"poll_worker_sync: {e}", flush=True)
+                self.after(8000, self.poll_worker_sync)
+        threading.Thread(target=work, daemon=True).start()
+
 
     def add_folder(self):
         name = simpledialog.askstring("フォルダ追加", "名前:", parent=self)

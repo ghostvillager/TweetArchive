@@ -28,9 +28,14 @@ body{font-family:"MS UI Gothic","Segoe UI",Tahoma,sans-serif;background:#f0f0f0;
 .sidebar .add-btn:hover{background:#e5f3ff;border-color:#66a}
 .main{flex:1;padding:8px 10px;overflow:auto}
 .timeline{max-width:480px}
-.tweet{background:#fff;margin:0 0 8px 0;padding:8px;border:1px solid #ccc;border-radius:3px;cursor:grab}
+.tweet{background:#fff;margin:0 0 8px 0;padding:8px;border:1px solid #ccc;border-radius:3px;cursor:grab;position:relative}
 .tweet:active{cursor:grabbing}
 .tweet.dragging{opacity:0.45}
+.tweet.selected{outline:2px solid #39f;background:#eef6ff}
+.tweet .sel{position:absolute;top:6px;left:6px;width:18px;height:18px;z-index:2}
+.sidebar .row.selected{background:#ffd8d8}
+.sidebar .row .fsel{margin-right:2px;flex-shrink:0}
+.toolbar .hint{font-size:11px;color:#666;margin-left:6px}
 .tweet .text{white-space:pre-wrap;line-height:1.4;font-size:13px;border:1px solid #ddd;padding:6px 8px;background:#fafafa;border-radius:2px;margin-bottom:6px}
 .tweet .media{display:flex;flex-wrap:wrap;gap:4px}
 .tweet .media img,.tweet .media video{max-width:100%;max-height:220px;border-radius:2px;border:1px solid #eee}
@@ -54,6 +59,7 @@ body{font-family:"MS UI Gothic","Segoe UI",Tahoma,sans-serif;background:#f0f0f0;
   <button onclick="location.reload()">↻ 更新</button>
   <button onclick="addTweet()">＋ ツイート追加</button>
   <button onclick="addFolder(currentPath)">＋ フォルダ</button>
+  <button onclick="deleteSelected()" style="color:#a00">選択を削除</button>
   <button onclick="exportStructure()" title="urls.txt形式で表示">構造を表示</button>
   <span class="title">Tweet Archive</span>
 </div>
@@ -88,6 +94,118 @@ function saveState() {
   localStorage.setItem(ASSIGN_KEY, JSON.stringify(assignments));
 }
 
+// フォルダ構成を Worker / ローカルAPI に送る（他端末・APKと共有）
+async function syncStateToServer() {
+  if (!canFetchNow()) return;
+  try {
+    const body = {
+      tree: tree,
+      assignments: assignments,
+      bookmarks: all.map(it => ({
+        id: it.id,
+        url: it.url,
+        folder: assignments[it.id] || it.folder || "未分類",
+        text: it.text || "",
+        media: it.media || [],
+      })),
+    };
+    const r = await fetch(apiUrl("/api/state"), {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.ok === false) {
+      console.warn("syncStateToServer failed", j);
+    }
+  } catch (e) {
+    console.warn("syncStateToServer error", e);
+  }
+}
+
+const selectedTweets = new Set();
+const selectedFolders = new Set();
+
+function toggleTweetSel(id, ev) {
+  if (ev) ev.stopPropagation();
+  if (selectedTweets.has(id)) selectedTweets.delete(id);
+  else selectedTweets.add(id);
+  const el = document.querySelector('.tweet[data-id="'+id+'"]');
+  if (el) el.classList.toggle('selected', selectedTweets.has(id));
+}
+
+function toggleFolderSel(path, ev) {
+  if (ev) { ev.preventDefault(); ev.stopPropagation(); }
+  if (!path) return;
+  if (selectedFolders.has(path)) selectedFolders.delete(path);
+  else selectedFolders.add(path);
+  renderMenu();
+}
+
+async function deleteSelected() {
+  const ids = [...selectedTweets];
+  const folders = [...selectedFolders].filter(p => p);
+  if (!ids.length && !folders.length) {
+    alert("削除するツイートまたはフォルダを選択してください。\n（チェックを付けます）");
+    return;
+  }
+  let msg = "";
+  if (ids.length) msg += "ツイート " + ids.length + " 件";
+  if (folders.length) msg += (msg ? " / " : "") + "フォルダ " + folders.length + " 個";
+  if (!confirm(msg + " を削除しますか？")) return;
+
+  // 先にローカル反映（体感を速く）
+  if (ids.length) {
+    all = all.filter(it => !ids.includes(it.id));
+    ids.forEach(id => { delete assignments[id]; });
+  }
+  folders.sort((a,b) => b.length - a.length); // 深い方から
+  folders.forEach(path => {
+    removeFolderNode(path);
+    Object.keys(assignments).forEach(id => {
+      const p = assignments[id];
+      if (p === path || (p && p.startsWith(path + "/"))) {
+        delete assignments[id];
+        all = all.filter(it => it.id !== id);
+      }
+    });
+    if (currentPath === path || (currentPath && currentPath.startsWith(path + "/"))) currentPath = "";
+  });
+  selectedTweets.clear();
+  selectedFolders.clear();
+  saveState();
+  renderMenu();
+  render();
+
+  // サーバへ即通知
+  if (canFetchNow()) {
+    try {
+      const r = await fetch(apiUrl("/api/delete"), {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ ids, folders }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || j.ok === false) {
+        // fallback: full state sync
+        await syncStateToServer();
+      }
+    } catch (e) {
+      try { await syncStateToServer(); } catch (e2) {}
+    }
+  }
+}
+
+function removeFolderNode(path) {
+  if (!path) return;
+  const parts = path.split("/");
+  const name = parts.pop();
+  const parentPath = parts.join("/");
+  const parent = findNode(parentPath);
+  if (!parent || !parent.children) return;
+  parent.children = parent.children.filter(c => c.name !== name);
+}
+
 function findNode(path) {
   if (!path) return tree;
   const parts = path.split("/");
@@ -105,36 +223,40 @@ function hasChildren(node) {
 }
 
 async function load() {
-  // リモート Worker があればそこから、なければ静的 JSON
+  // ローカルAPI or Worker の /api/state を優先（urls.txt と同期した最新）
   try {
-    if (canFetchNow() && !isLocalApi()) {
+    if (canFetchNow()) {
       const r = await fetch(apiUrl("/api/state") + "?" + Date.now());
       if (r.ok) {
         const st = await r.json();
         if (st.bookmarks) all = st.bookmarks;
-        if (st.assignments) assignments = st.assignments;
-        // ツリーが空なら bookmarks / assignments から組み立て
-        if (st.tree && st.tree.children && st.tree.children.length) {
+        if (st.assignments) assignments = Object.assign({}, st.assignments || {});
+        // bookmarks の folder も assignments に反映
+        (all || []).forEach(it => {
+          if (it.id && it.folder) assignments[it.id] = it.folder;
+        });
+        // サーバ tree と bookmarks の folder をマージ（欠け防止）
+        const names = new Set();
+        (all || []).forEach(it => names.add(it.folder || "未分類"));
+        Object.values(assignments || {}).forEach(f => names.add(f || "未分類"));
+        const ensureInto = (root, parts) => {
+          let node = root;
+          parts.forEach(p => {
+            if (!node.children) node.children = [];
+            let ch = node.children.find(x => x.name === p);
+            if (!ch) { ch = { name: p, open: true, children: [] }; node.children.push(ch); }
+            node = ch;
+          });
+        };
+        if (st.tree && st.tree.children) {
           tree = st.tree;
         } else {
-          const names = new Set();
-          (all || []).forEach(it => names.add(it.folder || "未分類"));
-          Object.values(assignments || {}).forEach(f => names.add(f || "未分類"));
           tree = { name: "root", open: true, children: [] };
-          const ensure = (parts) => {
-            let node = tree;
-            parts.forEach(p => {
-              if (!node.children) node.children = [];
-              let ch = node.children.find(x => x.name === p);
-              if (!ch) { ch = { name: p, open: true, children: [] }; node.children.push(ch); }
-              node = ch;
-            });
-          };
-          [...names].filter(Boolean).sort().forEach(n => {
-            ensure(String(n).split("/").filter(Boolean));
-          });
         }
-        // ローカルにもキャッシュ
+        [...names].filter(Boolean).forEach(n => {
+          ensureInto(tree, String(n).split("/").filter(Boolean));
+        });
+        tree.open = true;
         saveState();
         renderMenu();
         render();
@@ -146,6 +268,10 @@ async function load() {
   const r = await fetch("data/bookmarks.json?" + Date.now());
   all = await r.json();
   loadState();
+  // 静的JSONからも assignments を補完
+  (all || []).forEach(it => {
+    if (it.id && !(it.id in assignments)) assignments[it.id] = it.folder || "未分類";
+  });
 
   if (!tree.children || tree.children.length === 0) {
     const folders = [...new Set(all.map(x => x.folder || "未分類"))];
@@ -229,11 +355,23 @@ function createRow(path, label, isAll, isOpen, hasChild) {
   span.className = "label";
   span.textContent = label;
 
+  if (!isAll) {
+    const fsel = document.createElement("input");
+    fsel.type = "checkbox";
+    fsel.className = "fsel";
+    fsel.checked = selectedFolders.has(path);
+    fsel.onclick = (e) => toggleFolderSel(path, e);
+    row.appendChild(fsel);
+  }
   row.appendChild(tri);
   row.appendChild(img);
   row.appendChild(span);
+  if (!isAll && selectedFolders.has(path)) row.classList.add("selected");
 
-  row.onclick = () => { currentPath = path; renderMenu(); render(); };
+  row.onclick = (e) => {
+    if (e.target && e.target.classList && e.target.classList.contains("fsel")) return;
+    currentPath = path; renderMenu(); render();
+  };
 
   row.oncontextmenu = (e) => {
     e.preventDefault(); e.stopPropagation();
@@ -272,7 +410,10 @@ function createRow(path, label, isAll, isOpen, hasChild) {
     if (dragType === "tweet" && dragId) {
       // ツイート（ファイル）をフォルダへ
       assignments[dragId] = targetPath || "未分類";
+      const tw = all.find(x => x.id === dragId);
+      if (tw) tw.folder = targetPath || "未分類";
       saveState();
+      syncStateToServer();
       render();
     } else if (dragType === "folder" && dragId) {
       // フォルダを別フォルダの中へ（エクスプローラーと同じ）
@@ -341,6 +482,7 @@ function moveFolder(srcPath, destPath) {
   else if (currentPath.startsWith(srcPath + "/")) currentPath = newPath + currentPath.slice(srcPath.length);
 
   saveState();
+  syncStateToServer();
   renderMenu();
   render();
 }
@@ -371,15 +513,24 @@ function render() {
   content.innerHTML = items.map(it => {
     let media = "";
     (it.media || []).forEach(m => {
-      const src = m.path || m.url || "";
+      let src = m.url || m.path || "";
       if (!src) return;
-      if (m.type === "video") media += `<video src="${src}" controls preload="metadata"></video>`;
-      else media += `<img src="${src}" loading="lazy" alt="">`;
+      // Pages/APK ではローカル相対 path は使えない
+      if (!src.startsWith("http") && !isLocalApi()) return;
+      if (!src.startsWith("http") && isLocalApi()) {
+        /* local media/ok */
+      }
+      if (m.type === "video") media += `<video src="${src}" controls preload="metadata" playsinline></video>`;
+      else media += `<img src="${src}" loading="lazy" alt="" referrerpolicy="no-referrer">`;
     });
     const textHtml = (it.text && it.text.trim()) ? `<div class="text">${esc(it.text)}</div>` : "";
-    return `<div class="tweet" draggable="true" data-id="${it.id}"
+    const sel = selectedTweets.has(it.id) ? " selected" : "";
+    const checked = selectedTweets.has(it.id) ? "checked" : "";
+    return `<div class="tweet${sel}" draggable="true" data-id="${it.id}"
       ondragstart="onTweetDragStart(event,'${it.id}')"
-      ondragend="onTweetDragEnd(event)">${textHtml}<div class="media">${media}</div></div>`;
+      ondragend="onTweetDragEnd(event)">
+      <input type="checkbox" class="sel" ${checked} onclick="toggleTweetSel('${it.id}', event)">
+      ${textHtml}<div class="media">${media}</div></div>`;
   }).join("");
 }
 
@@ -525,6 +676,7 @@ function addFolder(parentPath) {
   // 親を開く（子ができたので▶が出る）
   parent.open = true;
   saveState();
+  syncStateToServer();
   renderMenu();
 }
 
@@ -545,6 +697,7 @@ function deleteFolder(path) {
   });
   if (currentPath === path || currentPath.startsWith(path + "/")) currentPath = "";
   saveState();
+  syncStateToServer();
   renderMenu();
   render();
 }
@@ -577,6 +730,7 @@ function renameFolder(path) {
   else if (currentPath.startsWith(path + "/")) currentPath = newPath + currentPath.slice(path.length);
 
   saveState();
+  syncStateToServer();
   renderMenu();
   render();
 }
